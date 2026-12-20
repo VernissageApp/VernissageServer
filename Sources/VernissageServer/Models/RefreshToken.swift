@@ -7,7 +7,7 @@
 import Fluent
 import Vapor
 
-/// User refresh token.
+/// User session containing the refresh token, its expiration date, and its revocation state.
 final class RefreshToken: Model, @unchecked Sendable {
 
     static let schema = "RefreshTokens"

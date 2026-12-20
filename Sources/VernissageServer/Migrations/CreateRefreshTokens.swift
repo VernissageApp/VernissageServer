@@ -48,4 +48,24 @@ extension RefreshToken {
             }
         }
     }
+
+    struct CreateTokenIndex: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase
+                    .create(index: "\(RefreshToken.schema)_tokenIndex")
+                    .on(RefreshToken.schema)
+                    .column("token")
+                    .run()
+            }
+        }
+
+        func revert(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase
+                    .drop(index: "\(RefreshToken.schema)_tokenIndex")
+                    .run()
+            }
+        }
+    }
 }

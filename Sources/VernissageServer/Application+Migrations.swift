@@ -247,5 +247,6 @@ extension Application {
         self.migrations.add(Attachment.AddOriginalImagePreserved())
         self.migrations.add(AttachmentHistory.AddOriginalImagePreserved())
         self.migrations.add(TrustedDevice.CreateTrustedDevices())
+        self.migrations.add(RefreshToken.CreateTokenIndex())
     }
 }

@@ -18,20 +18,21 @@ extension OAuthController: RouteCollection {
             .grouped("api")
             .grouped("v1")
             .grouped(OAuthController.uri)
-            .grouped(UserAuthenticator())
         
         authClientsGroup
+            .grouped(UserAuthenticator())
             .grouped(EventHandlerMiddleware(.oAuthAuthenticate))
             .grouped(CacheControlMiddleware(.noStore))
             .get("authorize", use: authenticate)
         
         authClientsGroup
+            .grouped(UserAuthenticator())
             .grouped(EventHandlerMiddleware(.oAuthAuthenticateCallback))
             .grouped(CacheControlMiddleware(.noStore))
             .post("authorize", use: authenticateCallback)
         
         authClientsGroup
-            .grouped(EventHandlerMiddleware(.oAuthAuthenticate))
+            .grouped(EventHandlerMiddleware(.oAuthAuthenticate, storeRequest: false, storeResponse: false))
             .grouped(CacheControlMiddleware(.noStore))
             .post("token", use: token)
     }
@@ -401,11 +402,7 @@ struct OAuthController {
         }
 
         let tokensService = request.application.services.tokensService
-        let refreshTokenFromDb = try await tokensService.validateRefreshToken(refreshToken: oldRefreshToken, on: request)
-        let user = try await tokensService.getUserByRefreshToken(refreshToken: refreshTokenFromDb.token, on: request)
-
-        let accessToken = try await tokensService.updateAccessTokens(forUser: user,
-                                                                     refreshToken: refreshTokenFromDb,
+        let accessToken = try await tokensService.updateAccessTokens(refreshToken: oldRefreshToken,
                                                                      regenerateRefreshToken: true,
                                                                      useCookies: false,
                                                                      useLongAccessToken: true,
