@@ -28,6 +28,10 @@ extension ControllersTests {
             try await application.attach(user: user1, role: Role.moderator)
             
             let user2 = try await application.createUser(userName: "markgonter", isBlocked: false)
+            let user2Id = try user2.requireID()
+            let deviceToken = try await application.services.trustedDevicesService.issue(
+                id: application.services.snowflakeService.generate(), userId: user2Id, replacing: nil, on: application.db
+            )
             
             // Act.
             let response = try await application.sendRequest(
@@ -40,6 +44,8 @@ extension ControllersTests {
             #expect(response.status == HTTPResponseStatus.ok, "Response http status code should be ok (200).")
             let userAfterRequest = try await application.getUser(id: user2.requireID())!
             #expect(userAfterRequest.isBlocked, "User should be blocked.")
+            let deviceStillTrusted = try await application.services.trustedDevicesService.isTrusted(deviceToken.value, for: user2Id, on: application.db)
+            #expect(deviceStillTrusted == false)
         }
         
         @Test

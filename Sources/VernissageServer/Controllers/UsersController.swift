@@ -1432,7 +1432,11 @@ struct UsersController {
         }
 
         user.isBlocked = true
-        try await user.save(on: request.db)
+        let trustedDevicesService = request.application.services.trustedDevicesService
+        try await request.db.transaction { database in
+            try await user.save(on: database)
+            try await trustedDevicesService.revoke(for: user.requireID(), on: database)
+        }
 
         return HTTPStatus.ok
     }
@@ -2402,11 +2406,13 @@ struct UsersController {
             throw EntityNotFoundError.twoFactorTokenNotFound
         }
 
+        let trustedDevicesService = request.application.services.trustedDevicesService
         try await request.db.transaction { database in
             user.twoFactorEnabled = false
 
-            try await twoFactorToken.delete(on: database)
             try await user.save(on: database)
+            try await twoFactorToken.delete(on: database)
+            try await trustedDevicesService.revoke(for: userId, on: database)
         }
 
         return HTTPStatus.ok

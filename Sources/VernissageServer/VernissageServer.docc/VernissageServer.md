@@ -360,6 +360,7 @@ The list below contains definitions of the objects used for communication with V
 - ``TimelineService``
 - ``TokensService``
 - ``TrendingService``
+- ``TrustedDevicesService``
 - ``TwoFactorTokensService``
 - ``UserAliasesService``
 - ``UserBlockedDomainsService``
@@ -606,6 +607,8 @@ The list below contains definitions of the objects used for communication with V
 - ``TrendingPeriod``
 - ``TrendingStatus``
 - ``TrendingUser``
+- ``TrustedDevice``
+- ``TrustedDeviceToken``
 - ``TwoFactorToken``
 - ``User``
 - ``UserAlias``

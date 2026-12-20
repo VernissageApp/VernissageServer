@@ -695,7 +695,7 @@ extension Application {
             let salt = VernissageServer.Password.generateSalt()
             let passwordHash = try VernissageServer.Password.hash("admin", withSalt: salt)
             let emailConfirmationGuid = UUID.init().uuidString
-            let gravatarHash = UsersService().createGravatarHash(from: "admin@\(domain)")
+            let gravatarHash = self.services.usersService.createGravatarHash(from: "admin@\(domain)")
             
             let (privateKey, publicKey) = try CryptoService().generateKeys()
             

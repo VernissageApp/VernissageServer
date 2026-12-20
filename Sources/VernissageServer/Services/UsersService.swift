@@ -18,7 +18,7 @@ extension Application.Services {
 
     var usersService: UsersServiceType {
         get {
-            self.application.storage[UsersServiceKey.self] ?? UsersService()
+            self.application.storage[UsersServiceKey.self] ?? UsersService(trustedDevicesService: self.trustedDevicesService)
         }
         nonmutating set {
             self.application.storage[UsersServiceKey.self] = newValue
@@ -119,11 +119,11 @@ protocol UsersServiceType: Sendable {
     /// - Parameters:
     ///   - userNameOrEmail: Username or email.
     ///   - password: Password string.
-    ///   - isMachineTrusted: Flag for trusted machine.
+    ///   - rememberDevice: Whether to remember the device after verifying a TOTP code.
     ///   - request: Incoming request context.
-    /// - Returns: Authenticated ``User``.
+    /// - Returns: The authenticated user and any newly issued trusted device token.
     /// - Throws: Authentication or database errors.
-    func login(userNameOrEmail: String, password: String, isMachineTrusted: Bool, on request: Request) async throws -> User
+    func login(userNameOrEmail: String, password: String, rememberDevice: Bool, on request: Request) async throws -> (User, TrustedDeviceToken?)
 
     /// Verifies whether provided password matches stored password for user.
     /// - Parameters:
@@ -321,6 +321,11 @@ protocol UsersServiceType: Sendable {
 
 /// A service for managing users.
 final class UsersService: UsersServiceType {
+    private let trustedDevicesService: TrustedDevicesServiceType
+
+    init(trustedDevicesService: TrustedDevicesServiceType) {
+        self.trustedDevicesService = trustedDevicesService
+    }
 
     func count(sinceLastLoginDate: Date?, on database: Database) async throws -> Int {
         var query = User.query(on: database)
@@ -470,10 +475,11 @@ final class UsersService: UsersServiceType {
         return userDtos
     }
 
-    func login(userNameOrEmail: String, password: String, isMachineTrusted: Bool, on request: Request) async throws -> User {
+    func login(userNameOrEmail: String, password: String, rememberDevice: Bool, on request: Request) async throws -> (User, TrustedDeviceToken?) {
 
         let failedLoginsService = request.application.services.failedLoginsService
         let loginAttempsExceeded = try await failedLoginsService.loginAttemptsExceeded(userName: userNameOrEmail, on: request)
+
         guard loginAttempsExceeded == false else {
             throw LoginError.loginAttemptsExceeded
         }
@@ -494,42 +500,76 @@ final class UsersService: UsersServiceType {
         }
 
         let passwordHash = try Password.hash(password, withSalt: salt)
+
         if user.password != passwordHash {
             try await failedLoginsService.saveFailedLoginAttempt(userName: userNameOrEmail, on: request)
             throw LoginError.invalidLoginCredentials
         }
 
-        if user.isBlocked {
-            throw LoginError.userAccountIsBlocked
-        }
+        let userId = try user.requireID()
 
-        if user.isApproved == false {
-            throw LoginError.userAccountIsNotApproved
-        }
+        return try await request.db.transaction { database in
+            // Serialize device issuance with account changes that revoke device tokens.
+            user.lastLoginDate = Date()
+            try await user.update(on: database)
 
-        if user.twoFactorEnabled && isMachineTrusted == false {
-            guard let token = request.headers.first(name: Constants.twoFactorTokenHeader) else {
-                throw LoginError.twoFactorTokenNotFound
+            // Recheck the account after acquiring the write lock.
+            guard let currentUser = try await User.find(userId, on: database), currentUser.password == passwordHash else {
+                throw LoginError.invalidLoginCredentials
             }
 
-            if token.isEmpty {
+            if currentUser.isBlocked {
+                throw LoginError.userAccountIsBlocked
+            }
+
+            if !currentUser.isApproved {
+                throw LoginError.userAccountIsNotApproved
+            }
+
+            guard currentUser.twoFactorEnabled else {
+                return (currentUser, nil)
+            }
+
+            // A valid remembered device permits login without a fresh TOTP code.
+            let deviceToken = request.cookies[Constants.isMachineTrustedName]?.string
+            let twoFactorCode = request.headers.first(name: Constants.twoFactorTokenHeader)
+            let renewingDeviceTrust = rememberDevice && twoFactorCode?.isEmpty == false
+
+            let isTrustedDevice = if let deviceToken {
+                try await self.trustedDevicesService.isTrusted(deviceToken, for: userId, on: database)
+            } else {
+                false
+            }
+
+            if isTrustedDevice && !renewingDeviceTrust {
+                return (currentUser, nil)
+            }
+
+            guard let twoFactorCode, !twoFactorCode.isEmpty else {
                 throw LoginError.twoFactorTokenNotFound
             }
 
             let twoFactorTokensService = request.application.services.twoFactorTokensService
-            guard let twoFactorToken = try await twoFactorTokensService.find(for: user.requireID(), on: request.db) else {
+            guard let twoFactorToken = try await twoFactorTokensService.find(for: userId, on: database) else {
                 throw EntityNotFoundError.twoFactorTokenNotFound
             }
 
-            guard try twoFactorTokensService.validate(token, twoFactorToken: twoFactorToken, allowBackupCode: true) else {
+            // Backup codes and existing trusted devices authorize login, but only a current TOTP code renews trust.
+            let isTotpCode = try twoFactorTokensService.validate(twoFactorCode, twoFactorToken: twoFactorToken, allowBackupCode: false)
+
+            guard isTotpCode || isTrustedDevice || twoFactorToken.backupTokens.contains(twoFactorCode) else {
                 throw TwoFactorTokenError.tokenNotValid
             }
+
+            guard rememberDevice && isTotpCode else {
+                return (currentUser, nil)
+            }
+
+            let id = request.application.services.snowflakeService.generate()
+            let issuedToken = try await self.trustedDevicesService.issue(id: id, userId: userId, replacing: deviceToken, on: database)
+
+            return (currentUser, issuedToken)
         }
-
-        user.lastLoginDate = Date()
-        try await user.save(on: request.db)
-
-        return user
     }
 
     func verifyPassword(userName: String, password: String, on database: Database) async throws -> Bool {
@@ -629,7 +669,10 @@ final class UsersService: UsersServiceType {
             user.salt = salt
             user.password = try Password.hash(password, withSalt: salt)
 
-            try await user.save(on: request.db)
+            try await request.db.transaction { database in
+                try await user.save(on: database)
+                try await self.trustedDevicesService.revoke(for: user.requireID(), on: database)
+            }
         } catch {
             throw ForgotPasswordError.passwordNotHashed
         }
@@ -665,7 +708,10 @@ final class UsersService: UsersServiceType {
         user.password = newPasswordHash
         user.salt = newSalt
 
-        try await user.update(on: request.db)
+        try await request.db.transaction { database in
+            try await user.update(on: database)
+            try await self.trustedDevicesService.revoke(for: userId, on: database)
+        }
     }
 
     func changeEmail(userId: Int64, email: String, on request: Request) async throws {
@@ -936,6 +982,7 @@ final class UsersService: UsersServiceType {
                 ])
                 .update()
             try await user.delete(force: false, on: transaction)
+            try await self.trustedDevicesService.revoke(for: userId, on: transaction)
         }
     }
 
