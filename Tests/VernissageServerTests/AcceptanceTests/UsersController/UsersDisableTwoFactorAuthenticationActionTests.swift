@@ -23,7 +23,7 @@ extension ControllersTests {
         func `Two factor token should be disabled for authorized user`() async throws {
             
             // Arrange.
-            _ = try await application.createUser(userName: "markustrampik")
+            let targetUser = try await application.createUser(userName: "markustrampik")
 
             let user = try await application.createUser(userName: "trondtrampik")
             try await application.attach(user: user, role: Role.moderator)
@@ -44,6 +44,10 @@ extension ControllersTests {
                 method: .POST,
                 headers: [ Constants.twoFactorTokenHeader: tokens.first ?? ""]
             )
+            let targetUserId = try targetUser.requireID()
+            let deviceToken = try await application.services.trustedDevicesService.issue(
+                id: application.services.snowflakeService.generate(), userId: targetUserId, replacing: nil, on: application.db
+            )
             
             // Act.
             let response = try await application.sendRequest(
@@ -54,6 +58,8 @@ extension ControllersTests {
             
             // Assert.
             #expect(response.status == HTTPResponseStatus.ok, "Response http status code should be ok (200).")
+            let deviceStillTrusted = try await application.services.trustedDevicesService.isTrusted(deviceToken.value, for: targetUserId, on: application.db)
+            #expect(deviceStillTrusted == false)
         }
        
         @Test

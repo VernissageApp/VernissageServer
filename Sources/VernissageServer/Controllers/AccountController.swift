@@ -189,12 +189,12 @@ struct AccountController {
     func login(request: Request) async throws -> Response {
         let loginRequestDto = try request.content.decode(LoginRequestDto.self)
         let usersService = request.application.services.usersService
-        let isMachineTrusted = self.isMachineTrusted(on: request)
-
-        let user = try await usersService.login(userNameOrEmail: loginRequestDto.userNameOrEmail,
-                                                password: loginRequestDto.password,
-                                                isMachineTrusted: isMachineTrusted,
-                                                on: request)
+        let (user, trustedDeviceToken) = try await usersService.login(
+            userNameOrEmail: loginRequestDto.userNameOrEmail,
+            password: loginRequestDto.password,
+            rememberDevice: loginRequestDto.useCookies == true && loginRequestDto.trustMachine == true,
+            on: request
+        )
         
         let tokensService = request.application.services.tokensService
         let accessToken = try await tokensService.createAccessTokens(forUser: user,
@@ -206,7 +206,7 @@ struct AccountController {
         
         return try await self.createAccessTokenResponse(on: request,
                                                         accessToken: accessToken,
-                                                        trustMachine: loginRequestDto.trustMachine)
+                                                        trustedDeviceToken: trustedDeviceToken)
     }
     
     /// This is a endpoint for signing out.
@@ -862,11 +862,13 @@ struct AccountController {
             throw TwoFactorTokenError.tokenNotValid
         }
         
+        let trustedDevicesService = request.application.services.trustedDevicesService
         try await request.db.transaction { database in
             user.twoFactorEnabled = false
 
-            try await twoFactorToken.delete(on: database)
             try await user.save(on: database)
+            try await twoFactorToken.delete(on: database)
+            try await trustedDevicesService.revoke(for: authorizationPayloadId, on: database)
         }
         
         return HTTPStatus.ok
@@ -952,7 +954,9 @@ struct AccountController {
         try await emailsService.dispatchConfirmAccountEmail(user: user, redirectBaseUrl: redirectBaseUrl, on: request)
     }
     
-    private func createAccessTokenResponse(on request: Request, accessToken: AccessTokens, trustMachine: Bool? = nil) async throws -> Response {
+    private func createAccessTokenResponse(on request: Request,
+                                           accessToken: AccessTokens,
+                                           trustedDeviceToken: TrustedDeviceToken? = nil) async throws -> Response {
         let response = try await accessToken.toAccessTokenDto().encodeResponse(for: request)
         response.status = .ok
         
@@ -979,11 +983,9 @@ struct AccountController {
             response.cookies[Constants.refreshTokenName] = cookieRefreshToken
             response.cookies[Constants.xsrfTokenName] = xsrfToken
             
-            if let trustMachine, trustMachine {
-                let isMachineTrustedTime: TimeInterval = 30 * 24 * 60 * 60  // 30 days
-                let isMachineTrustedExpirationDate = Date().addingTimeInterval(isMachineTrustedTime)
-                let isMachineTrustedCookie = HTTPCookies.Value(string: "\(trustMachine)",
-                                                               expires: isMachineTrustedExpirationDate,
+            if let trustedDeviceToken {
+                let isMachineTrustedCookie = HTTPCookies.Value(string: trustedDeviceToken.value,
+                                                               expires: trustedDeviceToken.expiryDate,
                                                                isSecure: request.application.environment != .development,
                                                                isHTTPOnly: true,
                                                                sameSite: HTTPCookies.SameSitePolicy.lax)
@@ -1035,13 +1037,5 @@ struct AccountController {
 
         let refreshTokenDto = try request.content.decode(RefreshTokenDto.self)
         return refreshTokenDto
-    }
-    
-    private func isMachineTrusted(on request: Request) -> Bool {
-        if let isMachineTrusted = request.cookies[Constants.isMachineTrustedName], isMachineTrusted.string.isEmpty == false {
-            return true
-        }
-
-        return false
     }
 }

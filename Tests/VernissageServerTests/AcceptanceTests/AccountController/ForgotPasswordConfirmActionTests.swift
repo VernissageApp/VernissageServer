@@ -22,9 +22,13 @@ extension ControllersTests {
         func `Password should be change for correct token`() async throws {
             
             // Arrange.
-            _ = try await application.createUser(userName: "annapink",
+            let user = try await application.createUser(userName: "annapink",
                                                  forgotPasswordGuid: "ANNAPINKGUID",
                                                  forgotPasswordDate: Date())
+            let userId = try user.requireID()
+            let deviceToken = try await application.services.trustedDevicesService.issue(
+                id: application.services.snowflakeService.generate(), userId: userId, replacing: nil, on: application.db
+            )
             
             let confirmationRequestDto = ForgotPasswordConfirmationRequestDto(forgotPasswordGuid: "ANNAPINKGUID", password: "newP@ssword")
             
@@ -36,6 +40,8 @@ extension ControllersTests {
             
             // Assert.
             #expect(response.status == HTTPResponseStatus.ok, "Response http status code should be ok (200).")
+            let deviceStillTrusted = try await application.services.trustedDevicesService.isTrusted(deviceToken.value, for: userId, on: application.db)
+            #expect(deviceStillTrusted == false)
             
             let newLoginRequestDto = LoginRequestDto(userNameOrEmail: "annapink", password: "newP@ssword")
             let newAccessTokenDto = try await application.getResponse(
