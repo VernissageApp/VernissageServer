@@ -9,6 +9,7 @@ import ActivityPubKit
 import Vapor
 import Testing
 import Fluent
+import JWT
 
 extension ControllersTests {
     
@@ -125,6 +126,11 @@ extension ControllersTests {
             #expect(response.status == .ok, "Response http status code should be ok (200).")
             #expect(oAuthTokenResponseDto.accessToken.isEmpty == false, "Access token have to be returned.")
             #expect(oAuthTokenResponseDto.refreshToken == nil, "Refresh token should not be returned.")
+            let payload = try await application.jwt.keys.verify(oAuthTokenResponseDto.accessToken, as: UserPayload.self)
+            #expect(payload.sessionId != nil)
+            let protectedResponse = try await application.sendRequest(to: "/account/email/verified", method: .GET,
+                                                                       headers: ["Authorization": "Bearer \(oAuthTokenResponseDto.accessToken)"])
+            #expect(protectedResponse.status == .ok)
         }
         
         @Test
@@ -175,6 +181,55 @@ extension ControllersTests {
             #expect(refreshOAuthTokenResponseDto.refreshToken?.isEmpty == false, "Refresh token have to be returned.")
         }
         
+        @Test
+        func `OAuth refresh should replace an expired access token while preserving its session`() async throws {
+
+            // Arrange.
+            let user = try await application.createUser(userName: "oauthsessionrefresh")
+            let client = try await application.createAuthDynamicClient(clientName: "SessionTestClient",
+                                                                         redirectUris: ["oauth-callback:/vernissage"],
+                                                                         scope: "read write",
+                                                                         grantTypes: [.authorizationCode, .refreshToken],
+                                                                         responseTypes: [.code])
+            let clientId = try #require(client.stringId())
+            let authorization = try await application.createOAuthClientRequest(authDynamicClientId: client.requireID(),
+                                                                                  userId: user.requireID(),
+                                                                                  csrfToken: String.createRandomString(length: 64),
+                                                                                  redirectUri: "oauth-callback:/vernissage",
+                                                                                  scope: "read write",
+                                                                                  state: "state",
+                                                                                  nonce: String.createRandomString(length: 32))
+            try await application.genereteOAuthClientRequestCode(oAuthClientRequest: authorization)
+            try await application.authorizeOAuthClientRequest(oAuthClientRequest: authorization)
+            let code = try #require(authorization.code)
+            let formHeaders: HTTPHeaders = ["Content-Type": "application/x-www-form-urlencoded"]
+            let initialBody = "grant_type=authorization_code&client_id=\(clientId)&code=\(code)&redirect_uri=oauth-callback:/vernissage"
+            let initialResponse = try await application.sendRequest(to: "/oauth/token", method: .POST,
+                                                                     headers: formHeaders, body: Data(initialBody.utf8))
+            try #require(initialResponse.status == .ok)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .customISO8601
+            let credentials = try initialResponse.content.decode(OAuthTokenResponseDto.self, using: decoder)
+            let refreshToken = try #require(credentials.refreshToken)
+            var payload = try await application.jwt.keys.verify(credentials.accessToken, as: UserPayload.self)
+            payload.exp = Date().addingTimeInterval(-60)
+            let expiredToken = try await application.jwt.keys.sign(payload)
+            let refreshBody = "grant_type=refresh_token&client_id=\(clientId)&refresh_token=\(refreshToken)"
+            var headers = formHeaders
+            headers.add(name: "Cookie", value: "\(Constants.accessTokenName)=\(expiredToken)")
+
+            // Act.
+            let response = try await application.sendRequest(to: "/oauth/token", method: .POST, headers: headers, body: Data(refreshBody.utf8))
+
+            // Assert.
+            try #require(response.status == .ok)
+            let refreshed = try response.content.decode(OAuthTokenResponseDto.self, using: decoder)
+            let refreshedPayload = try await application.jwt.keys.verify(refreshed.accessToken, as: UserPayload.self)
+            #expect(refreshedPayload.sessionId != nil)
+            #expect(refreshedPayload.sessionId == payload.sessionId)
+            #expect(refreshedPayload.scopes == payload.scopes)
+        }
+
         @Test
         func `Access token should be refreshed for correct refresh token and private client`() async throws {
             // Arrange.

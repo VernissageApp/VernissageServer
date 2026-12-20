@@ -18,7 +18,8 @@ extension Application.Services {
 
     var usersService: UsersServiceType {
         get {
-            self.application.storage[UsersServiceKey.self] ?? UsersService(trustedDevicesService: self.trustedDevicesService)
+            self.application.storage[UsersServiceKey.self] ?? UsersService(trustedDevicesService: self.trustedDevicesService,
+                                                                            tokensService: self.tokensService)
         }
         nonmutating set {
             self.application.storage[UsersServiceKey.self] = newValue
@@ -322,9 +323,11 @@ protocol UsersServiceType: Sendable {
 /// A service for managing users.
 final class UsersService: UsersServiceType {
     private let trustedDevicesService: TrustedDevicesServiceType
+    private let tokensService: TokensServiceType
 
-    init(trustedDevicesService: TrustedDevicesServiceType) {
+    init(trustedDevicesService: TrustedDevicesServiceType, tokensService: TokensServiceType) {
         self.trustedDevicesService = trustedDevicesService
+        self.tokensService = tokensService
     }
 
     func count(sinceLastLoginDate: Date?, on database: Database) async throws -> Int {
@@ -672,6 +675,7 @@ final class UsersService: UsersServiceType {
             try await request.db.transaction { database in
                 try await user.save(on: database)
                 try await self.trustedDevicesService.revoke(for: user.requireID(), on: database)
+                try await self.tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
             }
         } catch {
             throw ForgotPasswordError.passwordNotHashed
@@ -711,6 +715,7 @@ final class UsersService: UsersServiceType {
         try await request.db.transaction { database in
             try await user.update(on: database)
             try await self.trustedDevicesService.revoke(for: userId, on: database)
+            try await self.tokensService.revokeRefreshTokens(forUserId: userId, on: database)
         }
     }
 
@@ -983,6 +988,7 @@ final class UsersService: UsersServiceType {
                 .update()
             try await user.delete(force: false, on: transaction)
             try await self.trustedDevicesService.revoke(for: userId, on: transaction)
+            try await self.tokensService.revokeRefreshTokens(forUserId: userId, on: transaction)
         }
     }
 

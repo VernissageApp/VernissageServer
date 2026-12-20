@@ -1433,9 +1433,11 @@ struct UsersController {
 
         user.isBlocked = true
         let trustedDevicesService = request.application.services.trustedDevicesService
+        let tokensService = request.application.services.tokensService
         try await request.db.transaction { database in
             try await user.save(on: database)
             try await trustedDevicesService.revoke(for: user.requireID(), on: database)
+            try await tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
         }
 
         return HTTPStatus.ok
@@ -1815,7 +1817,16 @@ struct UsersController {
 
         let userRoleId = request.application.services.snowflakeService.generate()
         let userRole = try UserRole(id: userRoleId, userId: user.requireID(), roleId: role.requireID())
-        try await userRole.save(on: request.db)
+        let tokensService = request.application.services.tokensService
+        try await request.db.transaction { database in
+            try await tokensService.lockUser(userId: user.requireID(), on: database)
+            guard try await user.$roles.isAttached(to: role, on: database) == false else {
+                return
+            }
+
+            try await tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
+            try await userRole.save(on: database)
+        }
 
         return HTTPStatus.ok
     }
@@ -1869,7 +1880,16 @@ struct UsersController {
             throw EntityNotFoundError.roleNotFound
         }
 
-        try await user.$roles.detach(role, on: request.db)
+        let tokensService = request.application.services.tokensService
+        try await request.db.transaction { database in
+            try await tokensService.lockUser(userId: user.requireID(), on: database)
+            guard try await user.$roles.isAttached(to: role, on: database) else {
+                return
+            }
+
+            try await tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
+            try await user.$roles.detach(role, on: database)
+        }
 
         return HTTPStatus.ok
     }
@@ -2407,12 +2427,14 @@ struct UsersController {
         }
 
         let trustedDevicesService = request.application.services.trustedDevicesService
+        let tokensService = request.application.services.tokensService
         try await request.db.transaction { database in
             user.twoFactorEnabled = false
 
             try await user.save(on: database)
             try await twoFactorToken.delete(on: database)
             try await trustedDevicesService.revoke(for: userId, on: database)
+            try await tokensService.revokeRefreshTokens(forUserId: userId, on: database)
         }
 
         return HTTPStatus.ok

@@ -10,6 +10,8 @@ import JWT
 /// Data stored in the JWT token.
 struct UserPayload: JWTPayload, Authenticatable {    
     var id: String
+    /// Identifier of the server-side session associated with this access token.
+    var sessionId: String?
     var userName: String
     var email: String?
     var name: String?
@@ -23,7 +25,7 @@ struct UserPayload: JWTPayload, Authenticatable {
     var isMovedTo: Bool?
 
     func verify(using algorithm: some JWTKit.JWTAlgorithm) async throws {
-        // nothing to verify
+        try ExpirationClaim(value: self.exp).verifyNotExpired()
     }
 }
 

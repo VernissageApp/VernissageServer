@@ -23,7 +23,7 @@ extension AccountController: RouteCollection {
             .post("login", use: login)
         
         accountGroup
-            .grouped(EventHandlerMiddleware(.accountLogout))
+            .grouped(EventHandlerMiddleware(.accountLogout, storeRequest: false))
             .grouped(CacheControlMiddleware(.noStore))
             .post("logout", use: logout)
         
@@ -79,7 +79,7 @@ extension AccountController: RouteCollection {
             .post("confirm", use: forgotPasswordConfirm)
         
         accountGroup
-            .grouped(EventHandlerMiddleware(.accountRefresh))
+            .grouped(EventHandlerMiddleware(.accountRefresh, storeRequest: false, storeResponse: false))
             .grouped(CacheControlMiddleware(.noStore))
             .post("refresh-token", use: refresh)
         
@@ -211,8 +211,7 @@ struct AccountController {
     
     /// This is a endpoint for signing out.
     ///
-    /// This endpoint is signing out user from the system. His main responsibility is to clear cookies from the browser.
-    /// Only serve have access to the cookies and only server can clear them.
+    /// Revokes the current session and clears cookies from the browser.
     ///
     /// > Important: Endpoint URL: `/api/v1/account/logout`.
     ///
@@ -225,6 +224,7 @@ struct AccountController {
     /// ```
     @Sendable
     func logout(request: Request) async throws -> Response {
+        try await request.application.services.tokensService.revokeCurrentSession(on: request)
         return try await self.clearCookies(on: request)
     }
     
@@ -637,11 +637,7 @@ struct AccountController {
         
         let tokensService = request.application.services.tokensService
 
-        let refreshTokenFromDb = try await tokensService.validateRefreshToken(refreshToken: oldRefreshToken.refreshToken, on: request)
-        let user = try await tokensService.getUserByRefreshToken(refreshToken: refreshTokenFromDb.token, on: request)
-
-        let accessToken = try await tokensService.updateAccessTokens(forUser: user,
-                                                                     refreshToken: refreshTokenFromDb,
+        let accessToken = try await tokensService.updateAccessTokens(refreshToken: oldRefreshToken.refreshToken,
                                                                      regenerateRefreshToken: oldRefreshToken.regenerateRefreshToken,
                                                                      useCookies: oldRefreshToken.useCookies,
                                                                      useLongAccessToken: false,
@@ -652,9 +648,9 @@ struct AccountController {
         return try await self.createAccessTokenResponse(on: request, accessToken: accessToken)
     }
     
-    /// Revoke refresh token.
+    /// Revoke all sessions for a user.
     ///
-    /// Endpoint will revoke all refresh tokens created in context of specified in Url user. Access to that endpoint have administrator
+    /// Revokes all refresh tokens and their associated access tokens for the specified user. Access to that endpoint have administrator
     /// and user mentioned in the Url (when user and `accessToken` match).
     ///
     /// > Important: Endpoint URL: `/api/v1/account/refresh-token/:userName`.
@@ -694,13 +690,15 @@ struct AccountController {
             throw EntityNotFoundError.userNotFound
         }
 
-        // Administrator can revoke all refresh tokens.
-        guard authorizationPayload.isAdministrator() || authorizationPayload.userName == user.userName else {
+        // Administrator can revoke all sessions.
+        guard authorizationPayload.isAdministrator() || authorizationPayload.id.toId() == user.id else {
             throw Abort(.forbidden)
         }
         
         let tokensService = request.application.services.tokensService
-        try await tokensService.revokeRefreshTokens(forUser: user, on: request)
+        try await request.db.transaction { database in
+            try await tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
+        }
 
         return HTTPStatus.ok
     }
@@ -863,12 +861,14 @@ struct AccountController {
         }
         
         let trustedDevicesService = request.application.services.trustedDevicesService
+        let tokensService = request.application.services.tokensService
         try await request.db.transaction { database in
             user.twoFactorEnabled = false
 
             try await user.save(on: database)
             try await twoFactorToken.delete(on: database)
             try await trustedDevicesService.revoke(for: authorizationPayloadId, on: database)
+            try await tokensService.revokeRefreshTokens(forUserId: authorizationPayloadId, on: database)
         }
         
         return HTTPStatus.ok
