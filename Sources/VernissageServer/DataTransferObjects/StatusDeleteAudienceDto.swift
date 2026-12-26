@@ -8,7 +8,7 @@ import Vapor
 
 /// Immutable delivery data captured before deleting a private status or its audience.
 /// The signing key remains in the queue payload so account cleanup cannot prevent delivery.
-struct DirectMessageDeleteJobDto: Content {
+struct StatusDeleteAudienceDto: Content {
     let actorId: String
     let privateKey: String?
     let recipientActorIds: [String]

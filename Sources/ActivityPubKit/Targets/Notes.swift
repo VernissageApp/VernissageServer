@@ -11,8 +11,8 @@ extension ActivityPub {
         case get(ActorId, PrivateKeyPem, Path, UserAgent, Host)
         case create(NoteDto, ActorId, ActorId?, PrivateKeyPem, Path, UserAgent, Host)
         case update(ObjectId, Date, NoteDto, ActorId, ActorId?, PrivateKeyPem, Path, UserAgent, Host)
-        case announce(ObjectId, ActorId, Date, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host)
-        case unannounce(ObjectId, ActorId, Date, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host)
+        case announce(ObjectId, ActorId, Date, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host, AnnounceVisibility = .public, NoteDto? = nil)
+        case unannounce(ObjectId, ActorId, Date, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host, AnnounceVisibility = .public)
         case like(ObjectId, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host, [ActorId]? = nil)
         case unlike(ObjectId, ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host, [ActorId]? = nil)
         case delete(ActorId, ObjectId, PrivateKeyPem, Path, UserAgent, Host, [ActorId]? = nil)
@@ -62,7 +62,7 @@ extension ActivityPub.Notes: TargetType {
                            httpPath: path,
                            userAgent: userAgent,
                            host: host)
-        case .announce(_, let activityPubProfile, _, _, _, let privateKeyPem, let path, let userAgent, let host):
+        case .announce(_, let activityPubProfile, _, _, _, let privateKeyPem, let path, let userAgent, let host, _, _):
             return [:]
                 .signature(actorId: activityPubProfile,
                            privateKeyPem: privateKeyPem,
@@ -71,7 +71,7 @@ extension ActivityPub.Notes: TargetType {
                            httpPath: path,
                            userAgent: userAgent,
                            host: host)
-        case .unannounce(_, let activityPubProfile, _, _, _, let privateKeyPem, let path, let userAgent, let host):
+        case .unannounce(_, let activityPubProfile, _, _, _, let privateKeyPem, let path, let userAgent, let host, _):
             return [:]
                 .signature(actorId: activityPubProfile,
                            privateKeyPem: privateKeyPem,
@@ -120,8 +120,12 @@ extension ActivityPub.Notes: TargetType {
             
             // A Note's explicit audience must also address its Create envelope, including private messages.
             let hasAudience = noteDto.to != nil || noteDto.cc != nil
-            let cc = hasAudience ? noteDto.cc : self.createCc(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
-            let to = hasAudience ? noteDto.to : self.createTo(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
+            let cc = hasAudience
+                ? noteDto.cc
+                : self.createCc(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
+            let to = hasAudience
+                ? noteDto.to
+                : self.createTo(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
             
             return try? encoder.encode(
                 ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
@@ -138,9 +142,14 @@ extension ActivityPub.Notes: TargetType {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             
-            let cc = self.createCc(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
-            let to = self.createTo(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
-            
+            let hasAudience = noteDto.to != nil || noteDto.cc != nil
+            let cc = hasAudience
+                ? noteDto.cc
+                : self.createCc(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
+            let to = hasAudience
+                ? noteDto.to
+                : self.createTo(activityPubProfile: activityPubProfile, activityPubReplyProfile: activityPubReplyProfile)
+
             return try? encoder.encode(
                 ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
                             type: .update,
@@ -152,44 +161,44 @@ extension ActivityPub.Notes: TargetType {
                             summary: nil,
                             signature: nil,
                             published: published.toISO8601String()))
-        case .announce(let activityPubStatusId, let activityPubProfile, let published, let activityPubReblogProfile, let activityPubReblogStatusId, _, _, _, _):
+        case .announce(let activityPubStatusId, let activityPubProfile, let published,
+                       let activityPubReblogProfile, let activityPubReblogStatusId, _, _, _, _, let visibility, let note):
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            
+            let audience = visibility.audience(actorId: activityPubProfile, originalActorId: activityPubReblogProfile)
+            let object = note.map { ObjectDto(id: $0.id, type: .note, object: $0) } ?? ObjectDto(id: activityPubReblogStatusId)
+
             return try? encoder.encode(
                 ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
                             type: .announce,
                             id: "\(activityPubStatusId)/activity",
                             actor: .single(ActorDto(id: activityPubProfile)),
-                            to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
-                            cc: .multiple([
-                                ActorDto(id: activityPubReblogProfile),
-                                ActorDto(id: "\(activityPubProfile)/followers")
-                            ]),
-                            object: .single(ObjectDto(id: activityPubReblogStatusId)),
+                            to: audience.to,
+                            cc: audience.cc,
+                            object: .single(object),
                             summary: nil,
                             signature: nil,
                             published: published.toISO8601String()))
-        case .unannounce(let activityPubStatusId, let activityPubProfile, let published, let activityPubReblogProfile, let activityPubReblogStatusId, _, _, _, _):
+        case .unannounce(let activityPubStatusId, let activityPubProfile, let published,
+                         let activityPubReblogProfile, let activityPubReblogStatusId, _, _, _, _, let visibility):
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            
+            let audience = visibility.audience(actorId: activityPubProfile, originalActorId: activityPubReblogProfile)
+
             return try? encoder.encode(
                 ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
                             type: .undo,
                             id: "\(activityPubStatusId)#announces/undo",
                             actor: .single(ActorDto(id: activityPubProfile)),
-                            to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
+                            to: audience.to,
+                            cc: audience.cc,
                             object: .single(ObjectDto(id: "\(activityPubStatusId)/activity",
                                                       type: .announce,
                                                       object: AnnouceDto(id: "\(activityPubStatusId)/activity",
                                                                          published: published.toISO8601String(),
                                                                          actor: .single(ActorDto(id: activityPubProfile)),
-                                                                         to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
-                                                                         cc: .multiple([
-                                                                            ActorDto(id: activityPubReblogProfile),
-                                                                            ActorDto(id: "\(activityPubProfile)/followers")
-                                                                         ]),
+                                                                         to: audience.to,
+                                                                         cc: audience.cc,
                                                                          object: .single(ObjectDto(id: activityPubReblogStatusId))))),
                             summary: nil,
                             signature: nil))

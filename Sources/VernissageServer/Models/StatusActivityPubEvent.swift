@@ -36,6 +36,10 @@ final class StatusActivityPubEvent: Model, @unchecked Sendable {
     @Field(key: "eventContext")
     var eventContext: String?
 
+    /// Identifies the exact boost even after its status has been deleted. This is intentionally not a foreign key.
+    @OptionalField(key: "reblogStatusId")
+    var reblogStatusId: Int64?
+
     @Timestamp(key: "startAt", on: .none)
     var startAt: Date?
     

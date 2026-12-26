@@ -95,4 +95,35 @@ extension Notification {
             }
         }
     }
+
+    struct AddReblogStatus: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            try await database
+                .schema(Notification.schema)
+                .field("reblogStatusId", .int64, .references(Status.schema, "id"))
+                .update()
+
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase
+                    .create(index: "\(Notification.schema)_reblogStatusIdIndex")
+                    .on(Notification.schema)
+                    .column("reblogStatusId")
+                    .run()
+            }
+        }
+
+        func revert(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase
+                    .drop(index: "\(Notification.schema)_reblogStatusIdIndex")
+                    .on(Notification.schema)
+                    .run()
+            }
+
+            try await database
+                .schema(Notification.schema)
+                .deleteField("reblogStatusId")
+                .update()
+        }
+    }
 }

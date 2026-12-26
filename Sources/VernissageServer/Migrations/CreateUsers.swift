@@ -476,4 +476,20 @@ extension User {
             // Cleared contact and profile details cannot be recovered.
         }
     }
+
+    struct AddUserFollowersField: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            try await database
+                .schema(User.schema)
+                .field("userFollowers", .string)
+                .update()
+        }
+
+        func revert(on database: Database) async throws {
+            try await database
+                .schema(User.schema)
+                .deleteField("userFollowers")
+                .update()
+        }
+    }
 }

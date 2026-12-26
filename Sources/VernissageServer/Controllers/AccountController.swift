@@ -516,17 +516,23 @@ struct AccountController {
     /// - Throws: `Validation.validationError` if validation errors occurs.
     /// - Throws: `EntityNotFoundError.userNotFound` if user not exists.
     /// - Throws: `ForgotPasswordError.userAccountIsBlocked` if user account is blocked. You cannot change password right now.
+    /// - Throws: `ForgotPasswordError.invalidRedirectBaseUrl` if the reset destination is not allowed by the instance configuration.
     @Sendable
     func forgotPasswordToken(request: Request) async throws -> HTTPResponseStatus {
         let forgotPasswordRequestDto = try request.content.decode(ForgotPasswordRequestDto.self)
-        
+
+        // Validate the reset destination before generating or replacing the user's token.
+        let redirectBaseUrl = try forgotPasswordRequestDto.validatedRedirectBaseUrl(
+            baseAddress: request.application.settings.cached?.baseAddress ?? "",
+            environment: request.application.environment)
+
         let usersService = request.application.services.usersService
         let emailsService = request.application.services.emailsService
 
         let user = try await usersService.forgotPassword(email: forgotPasswordRequestDto.email, on: request)
         
         try await emailsService.dispatchForgotPasswordEmail(user: user,
-                                                            redirectBaseUrl: forgotPasswordRequestDto.redirectBaseUrl,
+                                                            redirectBaseUrl: redirectBaseUrl,
                                                             on: request)
 
         return HTTPStatus.ok

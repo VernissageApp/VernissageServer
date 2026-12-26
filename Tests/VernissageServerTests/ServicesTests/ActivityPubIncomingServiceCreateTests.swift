@@ -392,6 +392,9 @@ struct ActivityPubIncomingServiceCreateTests {
         let activityPubIncomingService = ActivityPubIncomingService()
         let queueContext = application.getQueueContext(queueName: QueueName(string: "ActivityPubUserInboxJob"))
         let timelineService = application.services.timelineService
+        let previous = application.services.temporaryFileService
+        application.services.temporaryFileService = FixtureTemporaryFileService(base: previous)
+        defer { application.services.temporaryFileService = previous }
 
         let sourceUser = try await application.createUser(userName: "remotepubliccreate", isLocal: false)
         let followerRecipient = try await application.createUser(userName: "publicfollowerrecipient")
@@ -416,7 +419,7 @@ struct ActivityPubIncomingServiceCreateTests {
                               content: "Public create delivered to user inbox.",
                               attachment: [
                                 MediaAttachmentDto(mediaType: "image/png",
-                                                   url: externalImageUrl,
+                                                   url: FixtureTemporaryFileService.imageUrl,
                                                    name: "Public image",
                                                    blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
                                                    width: 1706,
@@ -555,5 +558,65 @@ struct ActivityPubIncomingServiceCreateTests {
             .first()
 
         #expect(status == nil, "Unsupported ActivityStreams object should not be created even when it has an image attachment.")
+    }
+
+    @Test
+    func `Followers-only reply grants access to an explicitly addressed local non-follower`() async throws {
+        // Arrange.
+        let author = try await application.createUser(userName: "remoteexplicitmention", isLocal: false)
+        let recipient = try await application.createUser(userName: "explicitmentionlocal")
+        let parentOwner = try await application.createUser(userName: "explicitmentionparent")
+        let parent = try await application.createStatus(user: parentOwner, note: "Public parent")
+        let noteId = author.activityPubProfile + "/statuses/explicit-mention"
+        let note = NoteDto(id: noteId, summary: nil, inReplyTo: parent.activityPubId, published: nil, updated: nil,
+                           url: noteId, attributedTo: author.activityPubProfile,
+                           to: .single(ActorDto(id: author.activityPubProfile + "/followers")),
+                           cc: .single(ActorDto(id: recipient.activityPubProfile)), sensitive: false, atomUri: nil,
+                           inReplyToAtomUri: nil, conversation: nil, content: "Restricted reply", attachment: nil, tag: nil)
+        let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .create,
+                                   id: noteId + "/activity", actor: .single(ActorDto(id: author.activityPubProfile)),
+                                   to: note.to, cc: note.cc, object: .single(ObjectDto(id: noteId, type: .note, object: note)),
+                                   summary: nil, signature: nil, published: nil)
+        let request = ActivityPubRequestDto(activity: activity, headers: [:], bodyHash: nil, bodyValue: "{}",
+                                            httpMethod: .post, httpPath: .sharedInbox, receivedAt: Date())
+        let context = application.getQueueContext(queueName: .apStatus)
+
+        // Act.
+        try await ActivityPubIncomingService().create(activityPubRequest: request, on: context.executionContext)
+
+        // Assert.
+        let status = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+        let service = application.services.statusesService
+        #expect(try await service.can(view: status, userId: recipient.requireID(), on: context.executionContext))
+    }
+
+    @Test
+    func `Envelope cannot grant access beyond the followers-only Note audience`() async throws {
+        // Arrange.
+        let author = try await application.createUser(userName: "remoteenvelopemention", isLocal: false)
+        let outsider = try await application.createUser(userName: "envelopementionlocal")
+        let parentOwner = try await application.createUser(userName: "envelopementionparent")
+        let parent = try await application.createStatus(user: parentOwner, note: "Public parent")
+        let noteId = author.activityPubProfile + "/statuses/envelope-mention"
+        let note = NoteDto(id: noteId, summary: nil, inReplyTo: parent.activityPubId, published: nil, updated: nil,
+                           url: noteId, attributedTo: author.activityPubProfile,
+                           to: .single(ActorDto(id: author.activityPubProfile + "/followers")), cc: .multiple([]),
+                           sensitive: false, atomUri: nil, inReplyToAtomUri: nil, conversation: nil,
+                           content: "Restricted reply", attachment: nil, tag: nil)
+        let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .create,
+                                   id: noteId + "/activity", actor: .single(ActorDto(id: author.activityPubProfile)),
+                                   to: note.to, cc: .single(ActorDto(id: outsider.activityPubProfile)),
+                                   object: .single(ObjectDto(id: noteId, type: .note, object: note)), summary: nil, signature: nil, published: nil)
+        let request = ActivityPubRequestDto(activity: activity, headers: [:], bodyHash: nil, bodyValue: "{}",
+                                            httpMethod: .post, httpPath: .sharedInbox, receivedAt: Date())
+        let context = application.getQueueContext(queueName: .apStatus)
+
+        // Act.
+        try await ActivityPubIncomingService().create(activityPubRequest: request, on: context.executionContext)
+
+        // Assert.
+        let status = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+        let service = application.services.statusesService
+        #expect(try await service.can(view: status, userId: outsider.requireID(), on: context.executionContext) == false)
     }
 }

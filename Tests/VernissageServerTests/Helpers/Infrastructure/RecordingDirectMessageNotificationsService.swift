@@ -18,6 +18,10 @@ struct RecordingDirectMessageNotificationsService: NotificationsServiceType {
         try await base.create(type: type, to: user, by: byUserId, statusId: statusId, mainStatusId: mainStatusId, on: context)
     }
 
+    func createReblog(reblog: Status, original: Status, on context: ExecutionContext) async throws {
+        try await base.createReblog(reblog: reblog, original: original, on: context)
+    }
+
     func createStored(type: NotificationType, to user: User, by byUserId: Int64, statusId: Int64?, mainStatusId: Int64?, on context: ExecutionContext) async throws -> VernissageServer.Notification? {
         let notification = try await base.createStored(type: type, to: user, by: byUserId,
                                                       statusId: statusId, mainStatusId: mainStatusId, on: context)
@@ -38,6 +42,10 @@ struct RecordingDirectMessageNotificationsService: NotificationsServiceType {
 
     func delete(type: NotificationType, to userId: Int64, by byUserId: Int64, statusId: Int64, on database: Database) async throws {
         try await base.delete(type: type, to: userId, by: byUserId, statusId: statusId, on: database)
+    }
+
+    func deleteReblog(reblog: Status, original: Status, on database: Database) async throws {
+        try await base.deleteReblog(reblog: reblog, original: original, on: database)
     }
 
     func list(for userId: Int64, linkableParams: LinkableParams, on database: Database) async throws -> [VernissageServer.Notification] {

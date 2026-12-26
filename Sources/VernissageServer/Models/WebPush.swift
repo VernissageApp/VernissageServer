@@ -24,6 +24,9 @@ struct WebPush {
 
     /// Destination for a direct-message notification; absent for other notification types.
     var conversationId: String? = nil
+
+    /// The persisted notification to reauthorize when the push is delivered.
+    var notificationId: Int64? = nil
 }
 
 extension WebPush {
@@ -32,6 +35,7 @@ extension WebPush {
         self.toUserId = try notification.user.requireID()
         self.pushSubscriptionId = pushSubscriptionId
         self.notificationType = notification.notificationType
+        self.notificationId = notification.id
     }
 }
 

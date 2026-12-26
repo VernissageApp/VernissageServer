@@ -10,6 +10,10 @@ import Queues
 import ActivityPubKit
 import SwiftSoup
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 extension Application.Services {
     struct ActivityPubDownloadStatusServiceKey: StorageKey {
         typealias Value = ActivityPubDownloadStatusServiceType
@@ -45,6 +49,11 @@ protocol ActivityPubDownloadStatusServiceType: Sendable {
 }
 
 final class ActivityPubDownloadStatusService: ActivityPubDownloadStatusServiceType {
+    private let urlSession: URLSession
+
+    init(urlSession: URLSession = .shared) {
+        self.urlSession = urlSession
+    }
 
     public func download(activityPubId: String, on context: ExecutionContext) async throws -> Status {
         try await self.download(activityPubId: activityPubId, allowPublicUrl: false, on: context)
@@ -79,6 +88,12 @@ final class ActivityPubDownloadStatusService: ActivityPubDownloadStatusServiceTy
             throw ActivityPubError.statusTypeNotSupported(noteDto.id, noteDto.type)
         }
 
+        // A server-side fetch can return a note that is restricted to that server's actor.
+        let visibility = StatusVisibility.fromActivityPub(to: noteDto.to?.actorIds() ?? [], cc: noteDto.cc?.actorIds() ?? [])
+        guard visibility.isPublic else {
+            throw EntityForbiddenError.statusForbidden
+        }
+
         // We cannot save statuses from blocked actors (via announce or search).
         if try await instanceBlockedUsersService.isActorBlockedByInstance(activityPubId: noteDto.attributedTo, on: context) {
             context.logger.info("Actor (\(noteDto.attributedTo)) of downloaded status is blocked by the instance.")
@@ -110,7 +125,8 @@ final class ActivityPubDownloadStatusService: ActivityPubDownloadStatusServiceTy
         context.logger.info("Creating status in local database: '\(activityPubId)'.")
         let status = try await statusesService.create(basedOn: noteDto,
                                                       userId: remoteUser.requireID(),
-                                                      visibility: .public,
+                                                      visibility: visibility,
+                                                      recipients: ([], []),
                                                       on: context)
 
         // Recalculate numer of user statuses.
@@ -135,7 +151,8 @@ final class ActivityPubDownloadStatusService: ActivityPubDownloadStatusServiceTy
         }
 
         do {
-            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent, host: noteUrl.host)
+            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent,
+                                                      host: noteUrl.host, urlSession: self.urlSession)
             if allowPublicUrl {
                 return try await activityPubClient.note(publicURL: noteUrl, activityPubProfile: defaultSystemUser.activityPubProfile)
             }

@@ -609,6 +609,8 @@ final class DirectMessagesService: DirectMessagesServiceType {
 
         let recipients = try await StatusRecipient.query(on: context.db)
             .filter(\.$user.$id == userId)
+            .join(Status.self, on: \Status.$id == \StatusRecipient.$status.$id)
+            .filter(Status.self, \.$directConversation.$id != nil)
             .with(\.$status)
             .all()
 

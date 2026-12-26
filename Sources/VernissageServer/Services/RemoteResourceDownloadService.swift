@@ -30,6 +30,7 @@ extension Application.Services {
     }
 }
 
+@_documentation(visibility: private)
 protocol RemoteResourceDownloadServiceType: Sendable {
     /// Downloads a remote file over HTTP or HTTPS using verified public addresses.
     ///

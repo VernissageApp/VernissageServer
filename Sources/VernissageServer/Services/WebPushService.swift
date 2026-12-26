@@ -6,6 +6,7 @@
 
 import Vapor
 import Fluent
+import FluentSQL
 import Queues
 
 extension Application.Services {
@@ -42,7 +43,27 @@ protocol WebPushServiceType: Sendable {
 
 /// A service for sending WebPush messages.
 final class WebPushService: WebPushServiceType {
+    private let client: (any Client)?
+
+    init(client: (any Client)? = nil) {
+        self.client = client
+    }
+
     func send(webPush: WebPush, on context: QueueContext) async throws {
+        // A reblog's audience can change while its push is queued. Older jobs without a notification id cannot be verified.
+        if webPush.notificationType == .reblog {
+            guard let notificationId = webPush.notificationId,
+                  try await Notification.query(on: context.application.db)
+                    .filter(\.$id == notificationId)
+                    .filter(\.$user.$id == webPush.toUserId)
+                    .filter(\.$byUser.$id == webPush.fromUserId)
+                    .filter(\.$notificationType == .reblog)
+                    .filter(.sql(embed: NotificationsService.visibilityFilter(userId: webPush.toUserId)))
+                    .first() != nil else {
+                return
+            }
+        }
+
         guard let pushSubscription = try await PushSubscription.find(webPush.pushSubscriptionId, on: context.application.db) else {
             context.logger.warning("[WebPush] Push subscription: '\(webPush.pushSubscriptionId)' not found.")
             return
@@ -56,6 +77,12 @@ final class WebPushService: WebPushServiceType {
         guard let toUser = try await User.find(webPush.toUserId, on: context.application.db) else {
             context.logger.warning("[WebPush] To user: '\(webPush.toUserId)' not found.")
             return
+        }
+
+        if webPush.notificationType == .reblog {
+            guard pushSubscription.$user.id == webPush.toUserId, pushSubscription.isEnabled(type: .reblog) else {
+                return
+            }
         }
 
         // Respect preference changes made after a direct-message push was queued.
@@ -97,7 +124,7 @@ final class WebPushService: WebPushServiceType {
         context.logger.info("[WebPush] Sending push notification to: '\(toUser.userName)', push subscription: '\(webPush.pushSubscriptionId)'.")
         let webPushEndpointUrl = URI(string: applicationSettings.webPushEndpoint)
         
-        let result = try await context.application.client.post(webPushEndpointUrl) { request in
+        let result = try await (self.client ?? context.application.client).post(webPushEndpointUrl) { request in
             // Encode JSON to the request body.
             try request.content.encode(webPushDto)
 

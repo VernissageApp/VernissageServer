@@ -142,5 +142,26 @@ extension ControllersTests {
             #expect(statusesFromApi.data[2].note == "Since note 8", "Third status is not visible.")
             #expect(statusesFromApi.data[3].note == "Since note 7", "Fourth status is not visible.")
         }
+
+        @Test
+        func `Home timeline filters inaccessible reblog before applying page limit`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityhomeowner")
+            let booster = try await application.createUser(userName: "visibilityhomebooster")
+            let reader = try await application.createUser(userName: "visibilityhomereader")
+            let publicStatus = try await application.createStatus(user: booster, note: "Visible")
+            let privateStatus = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let reblog = try await application.createStatus(user: booster, note: nil, reblogId: privateStatus.requireID())
+            _ = try await application.createUserStatus(type: .follow, user: reader, status: publicStatus)
+            _ = try await application.createUserStatus(type: .reblog, user: reader, status: reblog)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/timelines/home?limit=1", method: .GET,
+                                                              decodeTo: LinkableResultDto<StatusDto>.self)
+
+            // Assert.
+            #expect(response.data.map(\.id) == [publicStatus.stringId()])
+        }
     }
 }

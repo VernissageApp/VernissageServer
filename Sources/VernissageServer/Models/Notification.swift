@@ -29,6 +29,10 @@ final class Notification: Model, @unchecked Sendable {
     @OptionalParent(key: "mainStatusId")
     var mainStatus: Status?
     
+    /// The exact reblog responsible for a reblog notification. Older notifications may lack this reference.
+    @OptionalParent(key: "reblogStatusId")
+    var reblogStatus: Status?
+
     @Timestamp(key: "createdAt", on: .create)
     var createdAt: Date?
 
@@ -37,7 +41,13 @@ final class Notification: Model, @unchecked Sendable {
     
     init() { }
     
-    convenience init(id: Int64, notificationType: NotificationType, to userId: Int64, by byUserId: Int64,  statusId: Int64? = nil, mainStatusId: Int64? = nil) {
+    convenience init(id: Int64,
+                     notificationType: NotificationType,
+                     to userId: Int64,
+                     by byUserId: Int64,
+                     statusId: Int64? = nil,
+                     mainStatusId: Int64? = nil,
+                     reblogStatusId: Int64? = nil) {
         self.init()
 
         self.id = id
@@ -46,6 +56,7 @@ final class Notification: Model, @unchecked Sendable {
         self.$byUser.id = byUserId
         self.$status.id = statusId
         self.$mainStatus.id = mainStatusId
+        self.$reblogStatus.id = reblogStatusId
     }
 }
 

@@ -132,6 +132,16 @@ final class User: Model, @unchecked Sendable {
     @Field(key: "userOutbox")
     var userOutbox: String?
 
+    /// The followers collection advertised by a remote actor.
+    /// Nil marks a legacy profile that has not been refreshed yet. An empty value records that no collection was advertised.
+    @Field(key: "userFollowers")
+    var userFollowers: String?
+
+    /// The local followers route or the exact collection advertised by a remote actor.
+    var followersCollection: String? {
+        return self.isLocal ? "\(self.activityPubProfile)/followers" : self.userFollowers?.nilIfEmpty
+    }
+
     @Field(key: "featured")
     var featured: String?
     
@@ -238,6 +248,7 @@ final class User: Model, @unchecked Sendable {
                      sharedInbox: String? = nil,
                      userInbox: String? = nil,
                      userOutbox: String? = nil,
+                     userFollowers: String? = nil,
                      featured: String? = nil,
                      movedToUserId: Int64? = nil,
                      lastLoginDate: Date? = nil,
@@ -292,6 +303,7 @@ final class User: Model, @unchecked Sendable {
         self.sharedInbox = sharedInbox
         self.userInbox = userInbox
         self.userOutbox = userOutbox
+        self.userFollowers = userFollowers
         self.featured = featured
         self.$movedTo.id = movedToUserId
 
