@@ -599,7 +599,13 @@ extension Application {
             self.logger.notice("Cannot create string from file data ('\(dispisableEmailsPath)').")
             return
         }
-        
+                
+        // Remove the former disposable domain from existing installations before comparing counts.
+        try await DisposableEmail.query(on: database)
+            .filter(\.$domainNormalized == "XMAIL.COM")
+            .delete()
+
+        // Number of all disposable emails in the file.
         let dispisableEmailsLines = disposableEmailsString.split(separator: "\n")
         
         let amountInDatabase = try await DisposableEmail.query(on: database).count()
