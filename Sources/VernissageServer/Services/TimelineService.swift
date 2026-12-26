@@ -142,6 +142,8 @@ final class TimelineService: TimelineServiceType {
 
         var query = UserStatus.query(on: executionContext.db)
             .filter(\.$user.$id == userId)
+            .join(Status.self, on: \Status.$id == \UserStatus.$status.$id)
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: userId)))
             .with(\.$status) { status in
                 status.with(\.$attachments) { attachment in
                     attachment.with(\.$originalFile)
@@ -197,6 +199,7 @@ final class TimelineService: TimelineServiceType {
             .filter(\.$user.$id == userId)
             .join(Status.self, on: \Status.$id == \StatusBookmark.$status.$id)
             .filter(Status.self, \.$visibility != .mentioned)
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: userId)))
             .with(\.$status) { status in
                 status.with(\.$attachments) { attachment in
                     attachment.with(\.$originalFile)
@@ -252,6 +255,7 @@ final class TimelineService: TimelineServiceType {
             .filter(\.$user.$id == userId)
             .join(Status.self, on: \Status.$id == \StatusFavourite.$status.$id)
             .filter(Status.self, \.$visibility != .mentioned)
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: userId)))
             .with(\.$status) { status in
                 status.with(\.$attachments) { attachment in
                     attachment.with(\.$originalFile)
@@ -625,6 +629,7 @@ final class TimelineService: TimelineServiceType {
         var query = FeaturedStatus.query(on: executionContext.db)
             .filter(\.$createdAt > Date.yearAgo)
             .join(Status.self, on: \Status.$id == \FeaturedStatus.$status.$id)
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: nil)))
             .join(User.self, on: \User.$id == \Status.$user.$id)
             .filter(User.self, \.$deletedAt == nil)
             .with(\.$status) { status in

@@ -7,7 +7,7 @@
 import Fluent
 import Vapor
 
-/// An explicitly addressed local or remote recipient of a status.
+/// An explicitly addressed local or remote recipient of a direct message or followers-only status.
 final class StatusRecipient: Model, @unchecked Sendable {
     static let schema: String = "StatusRecipients"
 
@@ -23,7 +23,7 @@ final class StatusRecipient: Model, @unchecked Sendable {
     @Field(key: "recipientType")
     var recipientType: StatusRecipientType
 
-    /// Local read state. A remote recipient's read state is unknown, not a federated read receipt.
+    /// Local direct-message read state. A remote recipient's read state is unknown, not a federated read receipt.
     @Timestamp(key: "readAt", on: .none)
     var readAt: Date?
 

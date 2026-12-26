@@ -97,5 +97,26 @@ extension ControllersTests {
             #expect(details.hasUnreadMessages)
             #expect(recipient.readAt == nil)
         }
+
+        @Test
+        func `A hidden reblog notification cannot become the notification marker`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let booster = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            let reblog = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let hidden = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID(), reblogStatusId: try reblog.requireID())
+            try await hidden.create(on: application.db)
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: owner.userName, password: "p@ssword"),
+                to: "/notifications/marker/\(hidden.requireID())", method: .POST)
+
+            // Assert.
+            #expect(response.status == .notFound)
+            #expect(try await application.getNotificationMarker(user: owner) == nil)
+        }
+
     }
 }

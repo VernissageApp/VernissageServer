@@ -9,6 +9,7 @@ import ActivityPubKit
 import Vapor
 import Testing
 import Fluent
+import Queues
 
 extension ControllersTests {
     
@@ -49,6 +50,47 @@ extension ControllersTests {
             #expect(userStatuses.count == 0, "Statuses should be deleted from user's timelines.")
         }
         
+        @Test
+        func `An older unlist job reconstructs the followers-only Delete audience from deliveries`() async throws {
+            // Arrange.
+            let author = try await application.createUser(userName: "restrictedunlistowner", generateKeys: true)
+            let moderator = try await application.createUser(userName: "restrictedunlistmoderator")
+            try await application.attach(user: moderator, role: Role.moderator)
+            let status = try await application.createStatus(user: author, note: "Restricted", visibility: .followers)
+            let inbox = "https://previouslydelivered.example/inbox"
+            let event = StatusActivityPubEvent(id: await ApplicationManager.shared.generateId(), statusId: try status.requireID(),
+                                               userId: try author.requireID(), type: .create, eventContext: nil)
+            try await event.create(on: application.db)
+            let item = StatusActivityPubEventItem(id: await ApplicationManager.shared.generateId(),
+                                                  statusActivityPubEventId: try event.requireID(),
+                                                  url: inbox)
+            item.isSuccess = true
+            try await item.create(on: application.db)
+            let payload = StatusDeleteJobDto(userId: try author.requireID(), statusId: try status.requireID(),
+                                             activityPubStatusId: status.activityPubId, isDirectMessage: false, directMessage: nil)
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: moderator.userName, password: "p@ssword"),
+                to: "/statuses/\(status.requireID())/unlist", method: .POST)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let requests = DirectMessageDeliveryURLProtocol.requests
+            #expect(requests.count == 1)
+            let request = try #require(requests.first)
+            #expect(request.url?.absoluteString == inbox)
+            let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(request.httpBody))
+            #expect(activity.type == .delete)
+            #expect(activity.to?.actorIds() == [author.activityPubProfile + "/followers"])
+        }
+
         @Test
         func `Forbidden should be returned for regular user`() async throws {
             

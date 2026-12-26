@@ -861,6 +861,7 @@ final class UsersService: UsersServiceType {
         user.sharedInbox = person.endpoints?.sharedInbox
         user.userInbox = person.inbox
         user.userOutbox = person.outbox
+        user.userFollowers = person.followers ?? ""
         user.featured = person.featured?.nilIfEmpty
         user.$movedTo.id = try await self.resolveMovedToUserId(from: person, on: context)
         user.publishedAt = person.published?.fromISO8601String()
@@ -948,6 +949,7 @@ final class UsersService: UsersServiceType {
                         sharedInbox: person.endpoints?.sharedInbox,
                         userInbox: person.inbox,
                         userOutbox: person.outbox,
+                        userFollowers: person.followers ?? "",
                         featured: person.featured?.nilIfEmpty,
                         publishedAt: person.published?.fromISO8601String()
         )

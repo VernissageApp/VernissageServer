@@ -177,5 +177,36 @@ extension ControllersTests {
             #expect(statuses.data.contains(where: { $0.note == "ANON LIST FOLLOWERS" }) == false, "Followers status should not be returned.")
             #expect(statuses.data.contains(where: { $0.note == "ANON LIST MENTIONED" }) == false, "Mentioned status should not be returned.")
         }
+
+        @Test
+        func `Public status list excludes existing reblog of followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilitypubliclistowner")
+            let booster = try await application.createUser(userName: "visibilitypubliclistbooster")
+            let restricted = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let publicStatus = try await application.createStatus(user: booster, note: "Visible")
+            _ = try await application.createStatus(user: booster, note: nil, reblogId: restricted.requireID())
+
+            // Act.
+            let response = try await application.getResponse(to: "/statuses?sinceId=\(restricted.requireID())&limit=1", method: .GET,
+                                                              decodeTo: LinkableResultDto<StatusDto>.self)
+
+            // Assert.
+            #expect(response.data.map(\.id) == [publicStatus.stringId()])
+        }
+
+        @Test
+        func `Authenticated status list still includes viewer's own followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityownlistowner")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                                                              to: "/statuses?limit=1", method: .GET, decodeTo: LinkableResultDto<StatusDto>.self)
+
+            // Assert.
+            #expect(response.data.map(\.id) == [status.stringId()])
+        }
     }
 }

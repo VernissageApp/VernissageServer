@@ -117,5 +117,21 @@ extension ControllersTests {
             // Assert.
             #expect(errorResponse.status == HTTPResponseStatus.unauthorized, "Response http status code should be unauthorized (401).")
         }
+
+        @Test
+        func `Unrelated user cannot list favourites of restricted status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityfavouriteowner")
+            let reader = try await application.createUser(userName: "visibilityfavouritereader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            _ = try await application.createStatusFavourite(statusId: status.requireID(), userId: owner.requireID())
+
+            // Act.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/statuses/\(status.requireID())/favourited", method: .GET)
+
+            // Assert.
+            #expect(response.status == .forbidden)
+        }
     }
 }

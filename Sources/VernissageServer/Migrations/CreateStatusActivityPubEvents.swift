@@ -61,4 +61,31 @@ extension StatusActivityPubEvent {
                 .update()
         }
     }
+
+    struct AddReblogStatusId: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            try await database.schema(StatusActivityPubEvent.schema)
+                .field("reblogStatusId", .int64)
+                .update()
+
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase.create(index: "\(StatusActivityPubEvent.schema)_reblogStatusIdIndex")
+                    .on(StatusActivityPubEvent.schema)
+                    .column("reblogStatusId")
+                    .run()
+            }
+        }
+
+        func revert(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase.drop(index: "\(StatusActivityPubEvent.schema)_reblogStatusIdIndex")
+                    .on(StatusActivityPubEvent.schema)
+                    .run()
+            }
+
+            try await database.schema(StatusActivityPubEvent.schema)
+                .deleteField("reblogStatusId")
+                .update()
+        }
+    }
 }

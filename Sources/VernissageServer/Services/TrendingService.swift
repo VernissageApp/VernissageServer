@@ -6,6 +6,7 @@
 
 import Vapor
 import Fluent
+import FluentSQL
 import SQLKit
 import Queues
 
@@ -194,6 +195,7 @@ final class TrendingService: TrendingServiceType {
         var query = TrendingStatus.query(on: context.db)
             .filter(\.$trendingPeriod == period)
             .join(Status.self, on: \Status.$id == \TrendingStatus.$status.$id)
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: nil)))
             .join(User.self, on: \User.$id == \Status.$user.$id)
             .filter(User.self, \.$deletedAt == nil)
             .with(\.$status) { status in

@@ -206,13 +206,17 @@ struct ReportsController {
             throw EntityNotFoundError.userNotFound
         }
         
+        let statusesService = request.application.services.statusesService
         if let statusId = reportRequestDto.statusId?.toId() {
-            guard let _ = try await Status.query(on: request.db).filter(\.$id == statusId).first() else {
+            guard let status = try await Status.find(statusId, on: request.db) else {
                 throw EntityNotFoundError.statusNotFound
+            }
+
+            guard try await statusesService.can(view: status, userId: authorizationPayloadId, on: request.executionContext) else {
+                throw EntityForbiddenError.statusForbidden
             }
         }
         
-        let statusesService = request.application.services.statusesService
         let mainStatus = try await statusesService.getMainStatus(for: reportRequestDto.statusId?.toId(), on: request.executionContext)
         
         let id = request.application.services.snowflakeService.generate()

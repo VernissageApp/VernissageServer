@@ -40,7 +40,7 @@ protocol EmailsServiceType: Sendable {
     ///
     /// - Parameters:
     ///   - user: The user who requested the password reset.
-    ///   - redirectBaseUrl: The base URL for password reset links.
+    ///   - redirectBaseUrl: The validated, canonical base URL for password reset links.
     ///   - request: The HTTP request context used for localization, queueing, and database access.
     /// - Throws: An error if the email could not be dispatched or required data is missing.
     func dispatchForgotPasswordEmail(user: User, redirectBaseUrl: String, on request: Request) async throws

@@ -92,6 +92,11 @@ final class CollectionsService: CollectionsServiceType {
                     continue
                 }
 
+                let visibility = StatusVisibility.fromActivityPub(to: noteDto.to?.actorIds() ?? [], cc: noteDto.cc?.actorIds() ?? [])
+                guard visibility.isPublic else {
+                    continue
+                }
+
                 // Prevent creating new statuses when status doesn't contains any image.
                 guard let attachments = noteDto.attachment, !attachments.isEmpty, attachments.hasSupportedImages() else {
                     context.logger.warning("Featured collection note doesn't contain supported image attachments (status: \(featuredStatusId)).")
@@ -101,7 +106,8 @@ final class CollectionsService: CollectionsServiceType {
                 // Try to create status based on data from the collection.
                 status = try? await statusesService.create(basedOn: noteDto,
                                                            userId: userId,
-                                                           visibility: .public,
+                                                           visibility: visibility,
+                                                           recipients: ([], []),
                                                            on: context)
             }
 
@@ -110,7 +116,7 @@ final class CollectionsService: CollectionsServiceType {
                 status = try? await activityPubDownloadStatusService.download(activityPubId: featuredStatusId, on: context)
             }
 
-            guard let status, status.$user.id == userId else {
+            guard let status, status.$user.id == userId, status.visibility.isPublic, status.$directConversation.id == nil else {
                 continue
             }
 

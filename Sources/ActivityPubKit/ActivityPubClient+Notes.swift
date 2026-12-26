@@ -144,6 +144,8 @@ public extension ActivityPubClient {
     ///   - activityPubReblogProfile: The ActivityPub actor id of the original status owner.
     ///   - activityPubReblogStatusId: The ActivityPub id of the announced status.
     ///   - inbox: The destination inbox URL.
+    ///   - visibility: The audience of the announce.
+    ///   - note: Optional embedded original for a private self-reblog.
     /// - Throws: An error when required client configuration is missing or the request fails.
     func announce(
         activityPubStatusId: String,
@@ -151,7 +153,9 @@ public extension ActivityPubClient {
         published: Date,
         activityPubReblogProfile: String,
         activityPubReblogStatusId: String,
-        on inbox: URL
+        on inbox: URL,
+        visibility: ActivityPub.Notes.AnnounceVisibility = .public,
+        note: NoteDto? = nil
     ) async throws {
         guard let privatePemKey else {
             throw GenericError.missingPrivateKey
@@ -176,7 +180,9 @@ public extension ActivityPubClient {
                 privatePemKey,
                 inbox.path,
                 userAgent,
-                host
+                host,
+                visibility,
+                note
             )
         )
         
@@ -191,6 +197,7 @@ public extension ActivityPubClient {
     ///   - activityPubReblogProfile: The ActivityPub actor id of the original status owner.
     ///   - activityPubReblogStatusId: The ActivityPub id of the previously announced status.
     ///   - inbox: The destination inbox URL.
+    ///   - visibility: The audience to which the original announce was addressed.
     /// - Throws: An error when required client configuration is missing or the request fails.
     func unannounce(
         activityPubStatusId: String,
@@ -198,7 +205,8 @@ public extension ActivityPubClient {
         published: Date,
         activityPubReblogProfile: String,
         activityPubReblogStatusId: String,
-        on inbox: URL
+        on inbox: URL,
+        visibility: ActivityPub.Notes.AnnounceVisibility = .public
     ) async throws {
         guard let privatePemKey else {
             throw GenericError.missingPrivateKey
@@ -223,7 +231,8 @@ public extension ActivityPubClient {
                 privatePemKey,
                 inbox.path,
                 userAgent,
-                host
+                host,
+                visibility
             )
         )
         

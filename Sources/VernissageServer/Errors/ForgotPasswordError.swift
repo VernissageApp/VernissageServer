@@ -14,12 +14,13 @@ enum ForgotPasswordError: String, Error {
     case passwordNotHashed
     case saltCorrupted
     case emailIsEmpty
+    case invalidRedirectBaseUrl
 }
 
 extension ForgotPasswordError: LocalizedTerminateError {
     var status: HTTPResponseStatus {
         switch self {
-        case .emailIsEmpty: return .badRequest
+        case .emailIsEmpty, .invalidRedirectBaseUrl: return .badRequest
         case .userAccountIsBlocked: return .forbidden
         case .tokenExpired: return .forbidden
         case .tokenNotGenerated: return .internalServerError
@@ -36,6 +37,7 @@ extension ForgotPasswordError: LocalizedTerminateError {
         case .passwordNotHashed: return "Password was not hashed successfully."
         case .saltCorrupted: return "Password has been corrupted. Please contact with portal administrator."
         case .emailIsEmpty: return "User email is empty. Cannot send email with token."
+        case .invalidRedirectBaseUrl: return "Password reset redirect base URL is invalid."
         }
     }
 

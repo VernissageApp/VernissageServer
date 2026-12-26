@@ -53,6 +53,44 @@ struct ActivityPubActorProfileRefreshTests {
         #expect(storedUser.publicKey == fixture.publicKey)
         #expect(storedUser.userInbox == fixture.inbox)
         #expect(storedUser.sharedInbox == fixture.sharedInbox)
+        #expect(storedUser.userFollowers == fixture.followers)
+    }
+
+    @Test
+    func `Fresh legacy actor profile without a stored collection is refreshed once`() async throws {
+        // Arrange.
+        let fixture = try await Fixture()
+        defer { fixture.tearDown() }
+        let response = try fixture.stubResponse(requestedURL: fixture.actorID, declaring: fixture.actorID)
+
+        // Act.
+        let first = try await fixture.service.downloadIfNeeded(activityPubProfile: fixture.actorID, on: fixture.context)
+        response.requestURL.withLock { $0 = nil }
+        let second = try await fixture.service.downloadIfNeeded(activityPubProfile: fixture.actorID, on: fixture.context)
+
+        // Assert.
+        #expect(first?.followersCollection == fixture.followers)
+        #expect(second?.followersCollection == fixture.followers)
+        #expect(response.requestURL.withLock { $0 } == nil)
+    }
+
+    @Test
+    func `Actor without an advertised followers collection is cached without guessing its URL`() async throws {
+        // Arrange.
+        let fixture = try await Fixture()
+        defer { fixture.tearDown() }
+        let response = try fixture.stubResponse(requestedURL: fixture.actorID, declaring: fixture.actorID, includeFollowers: false)
+
+        // Act.
+        let first = try await fixture.service.downloadIfNeeded(activityPubProfile: fixture.actorID, on: fixture.context)
+        response.requestURL.withLock { $0 = nil }
+        let second = try await fixture.service.downloadIfNeeded(activityPubProfile: fixture.actorID, on: fixture.context)
+
+        // Assert.
+        #expect(first?.userFollowers == "")
+        #expect(first?.followersCollection == nil)
+        #expect(second?.followersCollection == nil)
+        #expect(response.requestURL.withLock { $0 } == nil)
     }
 
     private struct Fixture {
@@ -67,6 +105,7 @@ struct ActivityPubActorProfileRefreshTests {
 
         var inbox: String { origin + "/inbox" }
         var sharedInbox: String { origin + "/shared-inbox" }
+        var followers: String { origin + "/collections/subscribers.json" }
 
         init() async throws {
             let application = try await ApplicationManager.shared.application()
@@ -102,8 +141,9 @@ struct ActivityPubActorProfileRefreshTests {
             self.session = session
         }
 
-        func stubResponse(requestedURL: String, declaring declaredProfile: String) throws -> ActorProfileURLProtocol.Fixture {
-            let body = try JSONSerialization.data(withJSONObject: [
+        func stubResponse(requestedURL: String, declaring declaredProfile: String,
+        includeFollowers: Bool = true) throws -> ActorProfileURLProtocol.Fixture {
+            var actor: [String: Any] = [
                 "@context": "https://www.w3.org/ns/activitystreams",
                 "type": "Person",
                 "id": declaredProfile,
@@ -113,7 +153,11 @@ struct ActivityPubActorProfileRefreshTests {
                 "outbox": origin + "/outbox",
                 "endpoints": ["sharedInbox": sharedInbox],
                 "publicKey": ["id": declaredProfile + "#main-key", "owner": declaredProfile, "publicKeyPem": publicKey]
-            ])
+            ]
+            if includeFollowers {
+                actor["followers"] = followers
+            }
+            let body = try JSONSerialization.data(withJSONObject: actor)
             let response = ActorProfileURLProtocol.Fixture(url: try #require(URL(string: requestedURL)), body: body)
             ActorProfileURLProtocol.fixtures.withLock { $0[host] = response }
             return response
@@ -135,39 +179,5 @@ struct ActivityPubActorProfileRefreshTests {
             session.invalidateAndCancel()
             ActorProfileURLProtocol.fixtures.withLock { $0[host] = nil }
         }
-    }
-}
-
-private final class ActorProfileURLProtocol: URLProtocol {
-    final class Fixture: Sendable {
-        let url: URL
-        let body: Data
-        let requestURL = Mutex<String?>(nil)
-
-        init(url: URL, body: Data) {
-            self.url = url
-            self.body = body
-        }
-    }
-
-    static let fixtures = Mutex<[String: Fixture]>([:])
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() { }
-
-    override func startLoading() {
-        guard let url = request.url, let host = url.host,
-              let fixture = Self.fixtures.withLock({ $0[host] }),
-              url == fixture.url,
-              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
-            return
-        }
-
-        fixture.requestURL.withLock { $0 = url.absoluteString }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: fixture.body)
-        client?.urlProtocolDidFinishLoading(self)
     }
 }

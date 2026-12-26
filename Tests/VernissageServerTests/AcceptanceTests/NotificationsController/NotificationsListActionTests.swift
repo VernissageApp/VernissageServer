@@ -219,5 +219,123 @@ extension ControllersTests {
             #expect(stored.$mainStatus.id == nil)
             #expect(favourites.first?.byUser.id == fixture.recipient.stringId())
         }
+
+        @Test
+        func `Notification does not include inaccessible status or ancestor`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilitynotificationowner")
+            let reader = try await application.createUser(userName: "visibilitynotificationreader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let notification = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(),
+                                                               notificationType: .newComment, to: try reader.requireID(),
+                                                               by: try owner.requireID(), statusId: status.id, mainStatusId: status.id)
+            try await notification.create(on: application.db)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/notifications", method: .GET, decodeTo: LinkableResultDto<NotificationDto>.self)
+
+            // Assert.
+            let displayed = try #require(response.data.first { $0.id == notification.stringId() })
+            #expect(displayed.status == nil)
+            #expect(displayed.mainStatus == nil)
+        }
+
+        @Test
+        func `Mention notification includes the followers-only status for an explicitly mentioned user`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "mentionnotificationowner")
+            let reader = try await application.createUser(userName: "mentionnotificationreader")
+            let attachment = try await application.createAttachment(user: owner)
+            defer { application.clearFiles(attachments: [attachment]) }
+            let status = try await application.createStatus(user: owner, note: "Restricted @\(reader.userName)",
+                                                            attachmentIds: [try #require(attachment.stringId())], visibility: .followers)
+            let queueContext = application.getQueueContext(queueName: .statusSender)
+            try await StatusCreaterJob().dequeue(queueContext, status.requireID())
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/notifications", method: .GET, decodeTo: LinkableResultDto<NotificationDto>.self)
+
+            // Assert.
+            let notification = try #require(response.data.first { $0.notificationType == .mention })
+            #expect(notification.status?.id == status.stringId())
+        }
+
+        @Test
+        func `Existing hidden reblog notifications are filtered before pagination`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let publicBooster = try await application.createDirectMessageUser()
+            let privateBooster = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            _ = try await application.createStatus(user: publicBooster, note: nil, reblogId: original.requireID())
+            let visible = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try publicBooster.requireID(), statusId: try original.requireID())
+            try await visible.create(on: application.db)
+            _ = try await application.createStatus(user: privateBooster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let hidden = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try privateBooster.requireID(), statusId: try original.requireID())
+            try await hidden.create(on: application.db)
+
+            // Act.
+            let result = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                to: "/notifications?limit=1", method: .GET, decodeTo: LinkableResultDto<NotificationDto>.self)
+
+            // Assert.
+            #expect(result.data.map(\.id) == [visible.stringId()])
+            #expect(result.data.first?.status?.id == original.stringId())
+        }
+
+        @Test
+        func `Reblog notification remains visible for the explicitly addressed original author after unfollow`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let booster = try await application.createDirectMessageUser()
+            let follow = try await application.createFollow(sourceId: owner.requireID(), targetId: booster.requireID(), approved: true)
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            _ = try await application.getResponse(as: .user(userName: booster.userName, password: "p@ssword"),
+                to: "/statuses/\(original.requireID())/reblog", method: .POST,
+                data: ReblogRequestDto(visibility: .followers), decodeTo: StatusDto.self)
+            let notification = try #require(try await application.getNotification(type: .reblog,
+                                                                                  to: owner.requireID(),
+                                                                                  by: booster.requireID(),
+                                                                                  statusId: original.requireID()))
+            try await follow.delete(on: application.db)
+
+            // Act.
+            let result = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                to: "/notifications", method: .GET, decodeTo: LinkableResultDto<NotificationDto>.self)
+
+            // Assert.
+            #expect(result.data.contains { $0.id == notification.stringId() })
+        }
+
+        @Test
+        func `Exact public reblog notification remains visible with another hidden boost by the same actor`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let booster = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            let visible = try await application.createStatus(user: booster, note: nil, reblogId: original.requireID())
+            let hidden = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let visibleNotification = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID(), reblogStatusId: try visible.requireID())
+            try await visibleNotification.create(on: application.db)
+            let hiddenNotification = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID(), reblogStatusId: try hidden.requireID())
+            try await hiddenNotification.create(on: application.db)
+            let ambiguous = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID())
+            try await ambiguous.create(on: application.db)
+
+            // Act.
+            let result = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                to: "/notifications", method: .GET, decodeTo: LinkableResultDto<NotificationDto>.self)
+
+            // Assert.
+            #expect(result.data.map(\.id) == [visibleNotification.stringId()])
+        }
+
     }
 }

@@ -123,6 +123,31 @@ protocol StatusesServiceType: Sendable {
     /// - Throws: An error if the operation fails.
     func note(basedOn status: Status, replyToStatus: Status?, on context: ExecutionContext) async throws -> NoteDto
 
+    /// Persists the explicit audience of an incoming followers-only status within the caller's transaction.
+    /// - Parameters:
+    ///   - status: The newly persisted status or reblog.
+    ///   - recipients: The known recipient user identifiers and unresolved explicit actor identifiers.
+    ///   - context: The execution context providing the database transaction.
+    /// - Throws: Database errors.
+    func createRecipients(status: Status, recipients: StatusRecipients, on context: ExecutionContext) async throws
+
+    /// Returns the current remote inboxes authorized to receive a followers-only status.
+    /// - Parameters:
+    ///   - status: The followers-only status with loaded mentions.
+    ///   - context: The execution context for database operations.
+    /// - Returns: The distinct remote inbox URLs of approved followers and explicitly mentioned users.
+    /// - Throws: Database errors.
+    func followersOnlyInboxes(for status: Status, on context: ExecutionContext) async throws -> Set<String>
+
+    /// Returns the distinct destinations to which an existing boost was previously delivered or attempted.
+    /// Reads delivery history before removing a boost so an Undo or Delete cannot expand its audience.
+    /// - Parameters:
+    ///   - status: The existing boost that is being removed.
+    ///   - context: The execution context for database operations.
+    /// - Returns: The previously contacted remote inboxes.
+    /// - Throws: Database errors.
+    func reblogDeliveryInboxes(for status: Status, on context: ExecutionContext) async throws -> [String]
+
     /// Converts a status into an activity exposed in its owner's public ActivityPub outbox.
     ///
     /// Regular statuses are represented as `Create` activities and reblogs as `Announce` activities.
@@ -226,10 +251,15 @@ protocol StatusesServiceType: Sendable {
     ///   - noteDto: The NoteDto containing status information.
     ///   - userId: The user identifier creating the status.
     ///   - visibility: Explicit status visibility parsed from ActivityPub addressing.
+    ///   - recipients: Known recipient user identifiers and unresolved explicit actor identifiers of a followers-only note.
     ///   - context: The execution context for database and services.
     /// - Returns: The created Status.
     /// - Throws: An error if creation fails.
-    func create(basedOn noteDto: NoteDto, userId: Int64, visibility: StatusVisibility, on context: ExecutionContext) async throws -> Status
+    func create(basedOn noteDto: NoteDto,
+                userId: Int64,
+                visibility: StatusVisibility,
+                recipients: StatusRecipients,
+                on context: ExecutionContext) async throws -> Status
 
     /// Creates a new status based on a StatusRequestDto.
     ///
@@ -246,10 +276,14 @@ protocol StatusesServiceType: Sendable {
     /// - Parameters:
     ///   - status: The status to update.
     ///   - noteDto: The NoteDto containing updated data.
+    ///   - recipients: The explicit audience of a followers-only note, or nil when the update omits addressing.
     ///   - context: The execution context for database and services.
-    /// - Returns: The updated Status.
+    /// - Returns: The status after processing, with stale explicit edit versions ignored.
     /// - Throws: An error if the update fails.
-    func update(status: Status, basedOn noteDto: NoteDto, on context: ExecutionContext) async throws -> Status
+    func update(status: Status,
+                basedOn noteDto: NoteDto,
+                recipients: StatusRecipients?,
+                on context: ExecutionContext) async throws -> Status
 
     /// Updates an existing status based on a StatusRequestDto, preserving history.
     ///
@@ -339,6 +373,15 @@ protocol StatusesServiceType: Sendable {
     /// - Throws: An error if the check fails.
     func can(view status: Status, userId: Int64?, on context: ExecutionContext) async throws -> Bool
 
+    /// Filters statuses and reblogs according to the current viewer's access rights in a single database query.
+    /// - Parameters:
+    ///   - statuses: Statuses to check, in response order.
+    ///   - userId: The viewer, or nil for anonymous access.
+    ///   - context: The execution context for database operations.
+    /// - Returns: The statuses the viewer is authorized to see.
+    /// - Throws: Database errors.
+    func visible(statuses: [Status], userId: Int64?, on context: ExecutionContext) async throws -> [Status]
+
     /// Retrieves the original status given a status Id.
     ///
     /// - Parameters:
@@ -348,15 +391,15 @@ protocol StatusesServiceType: Sendable {
     /// - Throws: An error if the database query fails.
     func getOrginalStatus(id: Int64, on database: Database) async throws -> Status?
 
-    /// Retrieves a reblogged status for a user and status Id.
+    /// Retrieves the user's reblog of the requested status. A foreign reblog must be visible before resolving its original.
     ///
     /// - Parameters:
-    ///   - id: The original status identifier.
-    ///   - userId: The user identifier.
-    ///   - database: The database to query against.
-    /// - Returns: The reblogged ``Status`` or nil if not found.
-    /// - Throws: An error if the database query fails.
-    func getReblogStatus(id: Int64, userId: Int64, on database: Database) async throws -> Status?
+    ///   - id: The original status or reblog identifier.
+    ///   - userId: The user removing their reblog.
+    ///   - context: The execution context for database and permission checks.
+    /// - Returns: The user's reblog, or nil if not found.
+    /// - Throws: Forbidden when the requested foreign reblog is inaccessible, or database errors.
+    func getReblogStatus(id: Int64, userId: Int64, on context: ExecutionContext) async throws -> Status?
 
     /// Retrieves the main status in a chain of comments.
     ///
@@ -527,8 +570,10 @@ protocol StatusesServiceType: Sendable {
     ///   - statusId: The status identifier.
     ///   - note: The content string to parse mentions from (optional).
     ///   - context: The execution context for database and services.
-    /// - Returns: An array of StatusMention objects.
-    func getStatusMentions(statusId: Int64, note: String?, on context: ExecutionContext) async -> [StatusMention]
+    /// - Returns: The mention entities and identifiers of the users resolved from the note.
+    func getStatusMentions(statusId: Int64,
+                           note: String?,
+                           on context: ExecutionContext) async -> (mentions: [StatusMention], userIds: Set<Int64>)
 
     /// Extracts status hashtags from a note string.
     ///
@@ -676,6 +721,7 @@ final class StatusesService: StatusesServiceType {
             .filter(\.$user.$id == userId)
             .filter(\.$isLocal == true)
             .filter(\.$visibility ~~ [.public, .quietPublic])
+            .filter(.sql(embed: Self.visibilityFilter(userId: nil)))
     }
 
     func count(onlyComments: Bool, on database: Database) async throws -> Int {
@@ -796,7 +842,12 @@ final class StatusesService: StatusesServiceType {
         let baseAddress = applicationSettings?.baseAddress ?? ""
 
         let hashtags = status.hashtags.map({ NoteTagDto(from: $0, baseAddress: baseAddress) })
-        let mentions = try await self.getNoteMentions(statusMentions: status.mentions, on: context)
+        let restrictedRecipients = status.visibility == .followers ? try await self.mentionedUsers(for: status, on: context) : []
+        let mentions: [NoteTagDto] = if status.visibility == .followers {
+            restrictedRecipients.map { NoteTagDto(userName: $0.account, activityPubProfile: $0.activityPubProfile) }
+        } else {
+            try await self.getNoteMentions(statusMentions: status.mentions, on: context)
+        }
 
         let categories: [NoteTagDto] = if let category = status.category {
             [NoteTagDto(category: category.name, baseAddress: baseAddress)]
@@ -821,6 +872,10 @@ final class StatusesService: StatusesServiceType {
             for recipient in recipients where tags.contains(where: { $0.href == recipient.user.activityPubProfile }) == false {
                 tags.append(NoteTagDto(userName: recipient.user.account, activityPubProfile: recipient.user.activityPubProfile))
             }
+        } else if status.visibility == .followers {
+            // A restricted note must not address the public collection, even when it is a reply.
+            to = .multiple([ActorDto(id: "\(status.user.activityPubProfile)/followers")])
+            cc = .multiple(restrictedRecipients.map { ActorDto(id: $0.activityPubProfile) })
         } else {
             cc = self.createCc(status: status, replyToStatus: replyToStatus)
             to = self.createTo(status: status, replyToStatus: replyToStatus)
@@ -858,15 +913,16 @@ final class StatusesService: StatusesServiceType {
         let actor = status.user
 
         if let reblog = status.reblog {
+            guard let visibility = status.visibility.announceVisibility else {
+                throw EntityForbiddenError.statusForbidden
+            }
+            let audience = visibility.audience(actorId: actor.activityPubProfile, originalActorId: reblog.user.activityPubProfile)
             let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
                                        type: .announce,
                                        id: "\(status.activityPubId)/activity",
                                        actor: .single(ActorDto(id: actor.activityPubProfile)),
-                                       to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
-                                       cc: .multiple([
-                                           ActorDto(id: reblog.user.activityPubProfile),
-                                           ActorDto(id: "\(actor.activityPubProfile)/followers")
-                                       ]),
+                                       to: audience.to,
+                                       cc: audience.cc,
                                        object: .single(ObjectDto(id: reblog.activityPubId)),
                                        summary: nil,
                                        signature: nil,
@@ -1020,6 +1076,12 @@ final class StatusesService: StatusesServiceType {
             throw Abort(.notFound)
         }
 
+        guard let originalId = status.$reblog.id,
+              let original = try await Status.query(on: context.db).filter(\.$id == originalId).with(\.$user).first(),
+              original.canReblog(by: status.$user.id, visibility: status.visibility) else {
+            return
+        }
+
         switch status.visibility {
         case .public, .quietPublic, .followers:
             // Create reblogged statuses on local followers timeline.
@@ -1028,24 +1090,29 @@ final class StatusesService: StatusesServiceType {
             // Create mention notifications.
             try await self.createMentionNotifications(status: status, on: context)
 
-            // Create reblogged statuses on remote followers timeline.
-            try await self.scheduleAnnounceSend(status: status, followersOf: status.user.requireID(), on: context)
+            // The outgoing worker serializes the boost's own audience.
+            try await self.scheduleAnnounceSend(status: status, original: original, on: context)
         case .mentioned:
             break
         }
     }
 
     func send(unreblog activityPubUnreblog: ActivityPubUnreblogDto, on context: ExecutionContext) async throws {
-        guard let orginalStatus = try await self.get(id: activityPubUnreblog.orginalStatusId, on: context.db) else {
+        let visibility = activityPubUnreblog.visibility ?? .public
+        guard visibility != .followers || activityPubUnreblog.recipientInboxes?.isEmpty == false else {
+            return
+        }
+
+        guard let originalStatus = try await Status.query(on: context.db)
+            .filter(\.$id == activityPubUnreblog.orginalStatusId).with(\.$user).first() else {
             throw Abort(.notFound)
         }
 
-        switch orginalStatus.visibility {
-        case .public, .quietPublic, .followers:
-            try await self.scheduleUnannounceSend(activityPubUnreblog: activityPubUnreblog, on: context)
-        case .mentioned:
-            break
+        guard originalStatus.reblogRetractionVisibility(by: activityPubUnreblog.userId, visibility: visibility) == visibility else {
+            return
         }
+
+        try await self.scheduleUnannounceSend(activityPubUnreblog: activityPubUnreblog, originalAuthor: originalStatus.user, on: context)
     }
 
     func send(pin statusId: Int64, on context: ExecutionContext) async throws {
@@ -1151,7 +1218,11 @@ final class StatusesService: StatusesServiceType {
         return attachments
     }
 
-    func create(basedOn noteDto: NoteDto, userId: Int64, visibility: StatusVisibility, on context: ExecutionContext) async throws -> Status {
+    func create(basedOn noteDto: NoteDto,
+                userId: Int64,
+                visibility: StatusVisibility,
+                recipients: StatusRecipients,
+                on context: ExecutionContext) async throws -> Status {
 
         // First we need to check if status with same activityPubId already exists in the database.
         let statusFromDatabase = try await self.get(activityPubId: noteDto.id, on: context.db)
@@ -1212,6 +1283,10 @@ final class StatusesService: StatusesServiceType {
                             mainReplyToStatusId: mainStatus?.id ?? replyToStatus?.id,
                             publishedAt: noteDto.published?.fromISO8601String())
 
+        // A newly imported note may already contain an edit version from the originating server.
+        status.activityPubUpdatedAt = noteDto.updatedDate
+        status.updatedByUserAt = status.activityPubUpdatedAt
+
         let attachmentsFromDatabase = savedAttachments
         let replyToStatusFromDatabase = replyToStatus
 
@@ -1255,6 +1330,10 @@ final class StatusesService: StatusesServiceType {
                 // Create mentions based on note.
                 for statusMention in statusMentions {
                     try await statusMention.save(on: database)
+                }
+
+                if status.visibility == .followers {
+                    try await self.createRecipients(status: status, recipients: recipients, on: context.with(transaction: database))
                 }
 
                 // Create emojis based on note.
@@ -1307,10 +1386,15 @@ final class StatusesService: StatusesServiceType {
 
         // Replies always belong to the original status, even if a client sends a boost ID.
         if let parentId = statusRequestDto.replyToStatusId?.toId() {
-            guard let parent = try await self.getOrginalStatus(id: parentId, on: request.db) else {
+            guard let requestedParent = try await Status.find(parentId, on: request.db) else {
                 throw EntityNotFoundError.statusNotFound
             }
-            replyToStatusId = try parent.requireID()
+
+            guard try await self.can(view: requestedParent, userId: userId, on: request.executionContext) else {
+                throw EntityForbiddenError.statusForbidden
+            }
+
+            replyToStatusId = requestedParent.$reblog.id ?? parentId
         } else {
             replyToStatusId = nil
         }
@@ -1367,7 +1451,11 @@ final class StatusesService: StatusesServiceType {
                             mainReplyToStatusId: mainStatus?.id ?? replyToStatusId,
                             publishedAt: Date())
 
-        let statusMentions = try await statusesService.getStatusMentions(statusId: status.requireID(), note: status.note, on: request.executionContext)
+        let (statusMentions, mentionedUserIds) = try await statusesService.getStatusMentions(
+            statusId: status.requireID(),
+            note: status.note,
+            on: request.executionContext
+        )
         let statusHashtags = try await statusesService.getStatusHashtags(statusId: status.requireID(), note: status.note, on: request.executionContext)
 
         // Save status and attachments into database (in one transaction).
@@ -1399,6 +1487,11 @@ final class StatusesService: StatusesServiceType {
                 try await statusMention.save(on: database)
             }
 
+            if status.visibility == .followers {
+                try await self.createMentionRecipients(status: status, userIds: mentionedUserIds,
+                    on: request.executionContext.with(transaction: database))
+            }
+
             // We have to update number of user's statuses counter.
             try await request.application.services.statusesService.updateStatusCount(for: userId, on: database)
 
@@ -1416,39 +1509,16 @@ final class StatusesService: StatusesServiceType {
         return statusFromDatabase
     }
 
-    func update(status: Status, basedOn noteDto: NoteDto, on context: ExecutionContext) async throws -> Status {
-        // Copy status data to history table.
-        let newStatusHistoryId = context.application.services.snowflakeService.generate()
-        let statusHistory = try StatusHistory(id: newStatusHistoryId, from: status)
-
-        var exifHistories: [ExifHistory] = []
-        let attachmentHistories = status.attachments.map {
-            let newAttachmentHistoryId = context.application.services.snowflakeService.generate()
-
-            if let exif = $0.exif {
-                let newExifHistoryId = context.application.services.snowflakeService.generate()
-                let exifHistory = ExifHistory(id: newExifHistoryId, attachmentHistoryId: newAttachmentHistoryId, from: exif)
-                exifHistories.append(exifHistory)
-            }
-
-            return AttachmentHistory(id: newAttachmentHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
+    func update(status: Status,
+                basedOn noteDto: NoteDto,
+                recipients: StatusRecipients?,
+                on context: ExecutionContext) async throws -> Status {
+        let activityPubUpdatedAt = noteDto.updatedDate
+        guard status.canApplyActivityPubUpdate(updatedAt: activityPubUpdatedAt) else {
+            return status
         }
 
-        let statusHashtagHistories = status.hashtags.map {
-            let newStatusHashtagHistoryId = context.application.services.snowflakeService.generate()
-            return StatusHashtagHistory(id: newStatusHashtagHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
-        }
-
-        let statusMentionHistories = status.mentions.map {
-            let newStatusMentionHistoryId = context.application.services.snowflakeService.generate()
-            return StatusMentionHistory(id: newStatusMentionHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
-        }
-
-        let statusEmojiHistories = status.emojis.map {
-            let newStatusEmojiHistoryId = context.application.services.snowflakeService.generate()
-            return StatusEmojiHistory(id: newStatusEmojiHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
-        }
-
+        let statusId = try status.requireID()
         let userNames = noteDto.tag?.mentions() ?? []
         let hashtags = noteDto.tag?.hashtags() ?? []
         let emojis = noteDto.tag?.emojis() ?? []
@@ -1471,13 +1541,63 @@ final class StatusesService: StatusesServiceType {
         }
 
         context.logger.info("Saving status '\(noteDto.id)' in the database (with history).")
-        let exifHistoriesToSave = exifHistories
-        let previousAttachmentsFromDatabase = status.attachments
         let attachmentsFromDatabase = savedAttachments
-        let previousVisibility = status.visibility
         let exifService = context.services.exifService
 
-        try await context.application.db.transaction { database in
+        let wasUpdated = try await context.db.transaction { database in
+            guard let sql = database as? SQLDatabase else {
+                throw Abort(.internalServerError, reason: "ActivityPub status updates require SQL.")
+            }
+
+            // Acquire the row's write lock before reading its current version. This works on SQLite and PostgreSQL.
+            try await sql.raw("""
+                UPDATE \(ident: Status.schema) SET \(ident: "updatedAt") = \(ident: "updatedAt")
+                WHERE \(ident: "id") = \(bind: statusId)
+                """).run()
+
+            guard let status = try await self.get(id: statusId, on: database) else {
+                throw StatusError.incorrectStatusId
+            }
+
+            guard status.canApplyActivityPubUpdate(updatedAt: activityPubUpdatedAt) else {
+                return false
+            }
+
+            // Copy status data to history table.
+            let newStatusHistoryId = context.application.services.snowflakeService.generate()
+            let statusHistory = try StatusHistory(id: newStatusHistoryId, from: status)
+
+            var exifHistories: [ExifHistory] = []
+            let attachmentHistories = status.attachments.map {
+                let newAttachmentHistoryId = context.application.services.snowflakeService.generate()
+
+                if let exif = $0.exif {
+                    let newExifHistoryId = context.application.services.snowflakeService.generate()
+                    let exifHistory = ExifHistory(id: newExifHistoryId, attachmentHistoryId: newAttachmentHistoryId, from: exif)
+                    exifHistories.append(exifHistory)
+                }
+
+                return AttachmentHistory(id: newAttachmentHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
+            }
+
+            let statusHashtagHistories = status.hashtags.map {
+                let newStatusHashtagHistoryId = context.application.services.snowflakeService.generate()
+                return StatusHashtagHistory(id: newStatusHashtagHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
+            }
+
+            let statusMentionHistories = status.mentions.map {
+                let newStatusMentionHistoryId = context.application.services.snowflakeService.generate()
+                return StatusMentionHistory(id: newStatusMentionHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
+            }
+
+            let statusEmojiHistories = status.emojis.map {
+                let newStatusEmojiHistoryId = context.application.services.snowflakeService.generate()
+                return StatusEmojiHistory(id: newStatusEmojiHistoryId, statusHistoryId: newStatusHistoryId, from: $0)
+            }
+
+            let previousAttachmentsFromDatabase = status.attachments
+            let previousVisibility = status.visibility
+
             // Save status history in database.
             try await statusHistory.save(on: database)
 
@@ -1487,7 +1607,7 @@ final class StatusesService: StatusesServiceType {
             }
 
             // Save attachment exif histories with new status history.
-            for exifHistory in exifHistoriesToSave {
+            for exifHistory in exifHistories {
                 try await exifHistory.save(on: database)
             }
 
@@ -1510,7 +1630,10 @@ final class StatusesService: StatusesServiceType {
             status.note = noteDto.content ?? ""
             status.sensitive = noteDto.sensitive ?? false
             status.contentWarning = noteDto.summary
-            status.updatedByUserAt = noteDto.updated?.fromISO8601String() ?? Date()
+            status.updatedByUserAt = activityPubUpdatedAt ?? Date()
+            if let activityPubUpdatedAt {
+                status.activityPubUpdatedAt = activityPubUpdatedAt
+            }
             status.$category.id = category?.id
 
             // Save changes in orginal status.
@@ -1570,6 +1693,12 @@ final class StatusesService: StatusesServiceType {
                 try await statusMention.save(on: database)
             }
 
+            if status.visibility == .followers, let recipients {
+                let transactionContext = context.with(transaction: database)
+                try await self.synchronizeMentionRecipients(status: status, userIds: recipients.userIds, on: transactionContext)
+                try await self.synchronizeActorRecipients(status: status, actorIds: recipients.actorIds, on: transactionContext)
+            }
+
             // Delete old emojis.
             try await status.emojis.delete(on: database)
 
@@ -1588,14 +1717,17 @@ final class StatusesService: StatusesServiceType {
                     try await statusEmoji.save(on: database)
                 }
             }
+            return true
         }
 
-        guard let statusAfterUpdate = try await self.get(id: status.requireID(), on: context.db) else {
+        guard let statusAfterUpdate = try await self.get(id: statusId, on: context.db) else {
             throw StatusError.incorrectStatusId
         }
 
-        // Send notifications about update to users who boosted the status.
-        try await sendUpdateNotifications(for: statusAfterUpdate, on: context)
+        // Send notifications only for updates that were actually applied.
+        if wasUpdated {
+            try await sendUpdateNotifications(for: statusAfterUpdate, on: context)
+        }
 
         return statusAfterUpdate
     }
@@ -1636,7 +1768,11 @@ final class StatusesService: StatusesServiceType {
         }
 
         let statusHashtags = try await self.getStatusHashtags(statusId: status.requireID(), note: statusRequestDto.note, on: request.executionContext)
-        let statusMentions = try await self.getStatusMentions(statusId: status.requireID(), note: statusRequestDto.note, on: request.executionContext)
+        let (statusMentions, mentionedUserIds) = try await self.getStatusMentions(
+            statusId: status.requireID(),
+            note: statusRequestDto.note,
+            on: request.executionContext
+        )
 
         // Verify attachments ids.
         var attachments: [Attachment] = []
@@ -1753,6 +1889,11 @@ final class StatusesService: StatusesServiceType {
             // Create mentions based on note.
             for statusMention in statusMentions {
                 try await statusMention.save(on: database)
+            }
+
+            if status.visibility == .followers {
+                try await self.synchronizeMentionRecipients(status: status, userIds: mentionedUserIds,
+                                                            on: request.executionContext.with(transaction: database))
             }
         }
 
@@ -1982,6 +2123,7 @@ final class StatusesService: StatusesServiceType {
                     .with(\.$roles)
             }
             .filter(\.$reblog.$id == statusId)
+            .filter(.sql(embed: Self.visibilityFilter(userId: context.userId)))
 
         if let minId = linkableParams.minId?.toId() {
             queryBuilder = queryBuilder
@@ -2112,21 +2254,24 @@ final class StatusesService: StatusesServiceType {
     }
 
     private func createMentionNotifications(status: Status, on context: ExecutionContext) async throws {
-        for mention in status.mentions {
-            let user = try await User.query(on: context.db)
-                .group(.or) { group in
-                    group
-                        .filter(\.$userNameNormalized == mention.userNameNormalized)
-                        .filter(\.$accountNormalized == mention.userNameNormalized)
-                }
-                .first()
+        let users: [User]
+        if status.visibility == .followers {
+            users = try await self.mentionedUsers(for: status, on: context)
+        } else {
+            users = try await status.mentions.asyncMap { mention in
+                try await User.query(on: context.db)
+                    .group(.or) { group in
+                        group
+                            .filter(\.$userNameNormalized == mention.userNameNormalized)
+                            .filter(\.$accountNormalized == mention.userNameNormalized)
+                    }
+                    .first()
+            }.compactMap { $0 }
+        }
 
-            guard let user else {
-                continue
-            }
-
-            // Create notification for mentioned user.
-            let notificationsService = context.services.notificationsService
+        let notificationsService = context.services.notificationsService
+        for user in users {
+            // Create notification for the mentioned user.
             try await notificationsService.create(type: .mention,
                                                   to: user,
                                                   by: status.$user.id,
@@ -2242,6 +2387,171 @@ final class StatusesService: StatusesServiceType {
             .dispatch(ActivityPubStatusJob.self, eventContext, maxRetryCount: isDirectMessage ? 3 : 0)
     }
 
+    func followersOnlyInboxes(for status: Status, on context: ExecutionContext) async throws -> Set<String> {
+        let followsService = context.services.followsService
+        let followers = try await followsService.getFollowersOfSharedInboxes(followersOf: status.$user.id, on: context)
+        let mentions = try await self.mentionedUsers(for: status, on: context)
+        let mentionedInboxes = mentions.filter { $0.isLocal == false }.compactMap { $0.sharedInbox ?? $0.userInbox }
+        return Set(followers + mentionedInboxes)
+    }
+
+    func reblogDeliveryInboxes(for status: Status, on context: ExecutionContext) async throws -> [String] {
+        let reblogId = try status.requireID()
+        guard let originalId = status.$reblog.id else {
+            return []
+        }
+
+        let events = try await StatusActivityPubEvent.query(on: context.db)
+            .filter(\.$reblogStatusId == reblogId)
+            .filter(\.$type == .announce)
+            .all(\.$id)
+
+        var eventIds = events
+        if events.isEmpty, let createdAt = status.createdAt {
+            // Previous releases associated Announce events with the original only.
+            let legacyEvents = try await StatusActivityPubEvent.query(on: context.db)
+                .filter(\.$status.$id == originalId)
+                .filter(\.$user.$id == status.$user.id)
+                .filter(\.$type == .announce)
+                .filter(\.$reblogStatusId == nil)
+                .all()
+
+            let matchingEvents = legacyEvents.filter { event in
+                guard let eventContext = event.eventContext,
+                      let payload = try? ActivityPubStatusJobDataDto(from: eventContext) else {
+                    return false
+                }
+                return payload.activityPubReblog?.activityPubStatusId == status.activityPubId
+            }
+            eventIds += try matchingEvents.map { try $0.requireID() }
+
+            // Successful legacy events discarded their payloads. A unique event and boost can still be correlated.
+            if matchingEvents.isEmpty, legacyEvents.count == 1,
+               let legacy = legacyEvents.first, legacy.eventContext == nil,
+               let eventCreatedAt = legacy.createdAt, eventCreatedAt >= createdAt,
+               try await Status.query(on: context.db)
+                .filter(\.$reblog.$id == originalId)
+                .filter(\.$user.$id == status.$user.id)
+                .count() == 1 {
+                eventIds.append(try legacy.requireID())
+            }
+        }
+
+        guard eventIds.isEmpty == false else {
+            return []
+        }
+
+        return try await StatusActivityPubEventItem.query(on: context.db)
+            .filter(\.$statusActivityPubEvent.$id ~~ eventIds)
+            .group(.or) { group in
+                group.filter(\.$isSuccess == true)
+                if events.isEmpty == false {
+                    // Include an in-flight delivery or a response lost after sending; legacy attempts were less precise.
+                    group.group(.and) { attempted in
+                        attempted.filter(\.$startAt != nil)
+                        attempted.filter(\.$isSuspended != true)
+                    }
+                }
+            }
+            .field(\.$url)
+            .unique()
+            .all(\.$url)
+    }
+
+    private func mentionedUsers(for status: Status, on context: ExecutionContext) async throws -> [User] {
+        guard let sql = context.db as? SQLDatabase else {
+            throw Abort(.internalServerError, reason: "Status recipient lookup requires SQL.")
+        }
+
+        let statusId = try status.requireID()
+        let userIds = try await sql.raw("""
+            SELECT \(ident: "userId") FROM \(ident: StatusRecipient.schema)
+            WHERE \(ident: "statusId") = \(bind: statusId)
+            UNION
+            SELECT \(ident: "userId") FROM \(ident: UserStatus.schema)
+            WHERE \(ident: "statusId") = \(bind: statusId) AND \(ident: "userStatusType") = \(bind: UserStatusType.mention.rawValue)
+            """).all(decodingColumn: "userId", as: Int64.self)
+
+        guard userIds.isEmpty == false else {
+            return []
+        }
+
+        return try await User.query(on: context.db).filter(\.$id ~~ userIds).all()
+    }
+
+    func createRecipients(status: Status, recipients: StatusRecipients, on context: ExecutionContext) async throws {
+        try await self.createMentionRecipients(status: status, userIds: recipients.userIds, on: context)
+        try await self.createActorRecipients(status: status, actorIds: recipients.actorIds, on: context)
+    }
+
+    private func createActorRecipients(status: Status, actorIds: Set<String>, on context: ExecutionContext) async throws {
+        guard actorIds.isEmpty == false else {
+            return
+        }
+
+        let statusId = try status.requireID()
+        let recipients = actorIds.map { actorId in
+            StatusActorRecipient(id: context.services.snowflakeService.generate(), statusId: statusId, activityPubProfile: actorId)
+        }
+        try await recipients.create(on: context.db)
+    }
+
+    private func synchronizeActorRecipients(status: Status, actorIds: Set<String>, on context: ExecutionContext) async throws {
+        let statusId = try status.requireID()
+        let existingIds = Set(try await StatusActorRecipient.query(on: context.db)
+            .filter(\.$status.$id == statusId)
+            .all(\.$activityPubProfile))
+        let removedIds = existingIds.subtracting(actorIds)
+
+        if removedIds.isEmpty == false {
+            try await StatusActorRecipient.query(on: context.db)
+                .filter(\.$status.$id == statusId)
+                .filter(\.$activityPubProfile ~~ Array(removedIds))
+                .delete()
+        }
+
+        try await self.createActorRecipients(status: status, actorIds: actorIds.subtracting(existingIds), on: context)
+    }
+
+    private func createMentionRecipients(status: Status, userIds: Set<Int64>, on context: ExecutionContext) async throws {
+        let statusId = try status.requireID()
+        let recipients = userIds.subtracting([status.$user.id]).map { userId in
+            StatusRecipient(id: context.services.snowflakeService.generate(), statusId: statusId, userId: userId, recipientType: .cc)
+        }
+
+        if recipients.isEmpty == false {
+            try await recipients.create(on: context.db)
+        }
+    }
+
+    private func synchronizeMentionRecipients(status: Status, userIds: Set<Int64>, on context: ExecutionContext) async throws {
+        let statusId = try status.requireID()
+        let desiredIds = userIds.subtracting([status.$user.id])
+        let existing = try await StatusRecipient.query(on: context.db)
+            .filter(\.$status.$id == statusId)
+            .all()
+        let existingIds = Set(existing.map { $0.$user.id })
+        let removedIds = existingIds.subtracting(desiredIds)
+
+        if removedIds.isEmpty == false {
+            try await StatusRecipient.query(on: context.db)
+                .filter(\.$status.$id == statusId)
+                .filter(\.$user.$id ~~ Array(removedIds))
+                .delete()
+        }
+
+        try await self.createMentionRecipients(status: status, userIds: desiredIds.subtracting(existingIds), on: context)
+
+        // Older mention timeline entries also grant access. Remove grants that the edited status no longer includes.
+        let legacyMentions = UserStatus.query(on: context.db)
+            .filter(\.$status.$id == statusId)
+            .filter(\.$userStatusType == .mention)
+        if desiredIds.isEmpty == false {
+            legacyMentions.filter(\.$user.$id !~ Array(desiredIds))
+        }
+        try await legacyMentions.delete()
+    }
+
     private func scheduleStatusSend(status: Status,
                                     mainStatus: Status?,
                                     sharedInbox: String?,
@@ -2250,20 +2560,20 @@ final class StatusesService: StatusesServiceType {
                                     on context: ExecutionContext) async throws {
         let followsService = context.services.followsService
 
-        // Sometimes we have additional shared inbox where we have to send status (like main author of the commented status).
-        let commonSharedInbox: [String] = if let sharedInbox { [sharedInbox] } else { [] }
-
-        // Calculate followers shared inboxes.
-        let followersSharedInboxes = try await followsService.getFollowersOfSharedInboxes(followersOf: userId, on: context)
-
-        // Calculate commentators shared inboxes.
-        let commentatorsSharedInboxes = try await self.getCommentatorsSharedInboxes(statusId: mainStatus?.requireID(), on: context)
-
-        // All combined shared inboxes.
-        let sharedInboxesSet = Set(commonSharedInbox + followersSharedInboxes + commentatorsSharedInboxes)
+        let sharedInboxesSet: Set<String>
+        if status.visibility == .followers {
+            // A followers-only reply is addressed to its own audience, not the thread's audience.
+            sharedInboxesSet = try await self.followersOnlyInboxes(for: status, on: context)
+        } else {
+            let commonSharedInbox = sharedInbox.map { [$0] } ?? []
+            let followersSharedInboxes = try await followsService.getFollowersOfSharedInboxes(followersOf: userId, on: context)
+            let commentatorsSharedInboxes = try await self.getCommentatorsSharedInboxes(statusId: mainStatus?.requireID(), on: context)
+            sharedInboxesSet = Set(commonSharedInbox + followersSharedInboxes + commentatorsSharedInboxes)
+        }
 
         // Removed blocked instances from shared inboxes where status should be sent.
-        let filteredSharedInboxes = await self.removeBlockedDomains(from: Array(sharedInboxesSet), userId: userId, on: context)
+        let audienceOwnerId = status.visibility == .followers ? status.$user.id : userId
+        let filteredSharedInboxes = await self.removeBlockedDomains(from: Array(sharedInboxesSet), userId: audienceOwnerId, on: context)
 
         // Create array with integration information.
         let snowflakeService = context.services.snowflakeService
@@ -2327,38 +2637,28 @@ final class StatusesService: StatusesServiceType {
         return (sharedInboxes + userInboxes).compactMap { $0 }
     }
 
-    private func scheduleAnnounceSend(status: Status, followersOf userId: Int64, on context: ExecutionContext) async throws {
+    private func scheduleAnnounceSend(status: Status, original: Status, on context: ExecutionContext) async throws {
         let followsService = context.services.followsService
+        let userId = status.$user.id
+        let reblogStatusId = try original.requireID()
 
-        guard let reblogStatusId = status.$reblog.id else {
-            context.logger.warning("Status: '\(status.stringId() ?? "")' cannot be announce to shared inbox. Missing reblogId property.")
-            return
-        }
-
-        guard let reblogStatus = try await Status.query(on: context.db)
-            .filter(\.$id == reblogStatusId)
-            .with(\.$user)
-            .first() else {
-            context.logger.warning("Status: '\(status.stringId() ?? "")' cannot be announce to shared inbox. Missing reblog status with id: '\(reblogStatusId)'.")
-            return
-        }
-
-        // Calculate followers shared inboxes.
+        // Notify the original author and the approved remote followers of the boosting actor.
         let followersSharedInboxes = try await followsService.getFollowersOfSharedInboxes(followersOf: userId, on: context)
-
-        // Removed blocked instances from shared inboxes where announce of status should be sent.
-        let filteredSharedInboxes = await self.removeBlockedDomains(from: Array(followersSharedInboxes), userId: userId, on: context)
+        var inboxes = Set(followersSharedInboxes)
+        if original.user.isLocal == false, let inbox = original.user.sharedInbox ?? original.user.userInbox {
+            inboxes.insert(inbox)
+        }
+        let filteredSharedInboxes = await self.removeBlockedDomains(from: Array(inboxes), userId: userId, on: context)
 
         // Create array with integration information.
         let snowflakeService = context.services.snowflakeService
-        let userId = try status.user.requireID()
 
         // Create DTO with announce information used to reblog.
         let activityPubReblog = ActivityPubReblogDto(activityPubStatusId: status.activityPubId,
                                                      activityPubProfile: status.user.activityPubProfile,
                                                      published: status.createdAt ?? Date(),
-                                                     activityPubReblogProfile: reblogStatus.user.activityPubProfile,
-                                                     activityPubReblogStatusId: reblogStatus.activityPubId)
+                                                     activityPubReblogProfile: original.user.activityPubProfile,
+                                                     activityPubReblogStatusId: original.activityPubId)
 
         // Prepare status ActivityPub event information.
         let newStatusActivityPubEventId = snowflakeService.generate()
@@ -2370,6 +2670,8 @@ final class StatusesService: StatusesServiceType {
                                                             userId: userId,
                                                             type: .announce,
                                                             eventContext: eventContextString)
+
+        statusActivityPubEvent.reblogStatusId = try status.requireID()
 
         let statusActivityPubEventItems = filteredSharedInboxes.map {
             let newStatusActivityPubEventItemId = snowflakeService.generate()
@@ -2388,11 +2690,22 @@ final class StatusesService: StatusesServiceType {
             .dispatch(ActivityPubStatusJob.self, eventContext)
     }
 
-    private func scheduleUnannounceSend(activityPubUnreblog: ActivityPubUnreblogDto, on context: ExecutionContext) async throws {
+    private func scheduleUnannounceSend(activityPubUnreblog: ActivityPubUnreblogDto, originalAuthor: User,
+                                        on context: ExecutionContext) async throws {
         let followsService = context.services.followsService
 
-        // Calculate followers shared inboxes.
-        let followersSharedInboxes = try await followsService.getFollowersOfSharedInboxes(followersOf: activityPubUnreblog.userId, on: context)
+        // Restricted Undo is delivered only to previously contacted inboxes.
+        let followersSharedInboxes: [String]
+        if let recipientInboxes = activityPubUnreblog.recipientInboxes {
+            followersSharedInboxes = recipientInboxes
+        } else {
+            let followers = try await followsService.getFollowersOfSharedInboxes(followersOf: activityPubUnreblog.userId, on: context)
+            var inboxes = Set(followers)
+            if originalAuthor.isLocal == false, let inbox = originalAuthor.sharedInbox ?? originalAuthor.userInbox {
+                inboxes.insert(inbox)
+            }
+            followersSharedInboxes = Array(inboxes)
+        }
 
         // Create array with integration information.
         let snowflakeService = context.services.snowflakeService
@@ -2408,6 +2721,8 @@ final class StatusesService: StatusesServiceType {
                                                             userId: userId,
                                                             type: .unannounce,
                                                             eventContext: eventContextString)
+
+        statusActivityPubEvent.reblogStatusId = activityPubUnreblog.statusId
 
         let statusActivityPubEventItems = followersSharedInboxes.map {
             let newStatusActivityPubEventItemId = snowflakeService.generate()
@@ -2471,8 +2786,12 @@ final class StatusesService: StatusesServiceType {
         let baseImagesPath = context.services.storageService.getBaseImagesPath(on: context)
         let baseAddress = context.settings.cached?.baseAddress ?? ""
 
+        guard let statuses = try? await self.visible(statuses: statuses, userId: context.userId, on: context) else {
+            return []
+        }
+
         let reblogIds = statuses.compactMap { $0.$reblog.id }
-        let reblogStatuses = try? await self.get(ids: reblogIds, on: context.db)
+        let reblogStatuses = reblogIds.isEmpty ? [] : (try? await self.get(ids: reblogIds, on: context.db)) ?? []
 
         let allStatusIds = statuses.compactMap { $0.id } + reblogIds
         let favouritedStatuses = try? await self.statusesAreFavourited(statusIds: allStatusIds, on: context)
@@ -2482,7 +2801,7 @@ final class StatusesService: StatusesServiceType {
 
         let statusDtos = await statuses.asyncMap { status in
             var reblogDto: StatusDto? = nil
-            if let reblogStatus = reblogStatuses?.first(where: { $0.id == status.$reblog.id }) {
+            if let reblogStatus = reblogStatuses.first(where: { $0.id == status.$reblog.id }) {
 
                 // Sort and map attachments placed in rebloged status.
                 let reblogAttachmentDtos = reblogStatus.attachments.sorted().map({ AttachmentDto(from: $0, baseImagesPath: baseImagesPath) })
@@ -2533,7 +2852,9 @@ final class StatusesService: StatusesServiceType {
 
         var reblogDto: StatusDto?
         if let reblogId = status.$reblog.id,
-           let reblog = try? await self.get(id: reblogId, on: context.db) {
+           let reblog = try? await self.get(id: reblogId, on: context.db),
+           reblog.$reblog.id == nil,
+           (try? await self.can(view: reblog, userId: context.userId, on: context)) == true {
             reblogDto = await self.convertToDto(status: reblog, attachments: reblog.attachments, attachUserInteractions: attachUserInteractions, on: context)
         }
 
@@ -2615,52 +2936,95 @@ final class StatusesService: StatusesServiceType {
     }
 
     func can(view status: Status, userId: Int64?, on context: ExecutionContext) async throws -> Bool {
-        if [.public, .quietPublic].contains(status.visibility) {
-            return true
+        return try await self.visible(statuses: [status], userId: userId, on: context).isEmpty == false
+    }
+
+    func visible(statuses: [Status], userId: Int64?, on context: ExecutionContext) async throws -> [Status] {
+        // Ordinary public statuses and the viewer's own statuses need no extra database lookup.
+        let uncheckedStatuses = statuses.filter { status in
+            status.$reblog.id != nil || (status.visibility.isPublic == false && status.$user.id != userId)
+        }
+        let uncheckedIds = Set(try uncheckedStatuses.map { try $0.requireID() })
+        guard uncheckedIds.isEmpty == false else {
+            return statuses
         }
 
-        guard let userId else {
-            return false
-        }
+        let visibleIds = Set(try await Status.query(on: context.db)
+            .filter(\.$id ~~ Array(uncheckedIds))
+            .filter(.sql(embed: Self.visibilityFilter(userId: userId)))
+            .all(\.$id))
 
-        let statusUserId = try status.user.requireID()
-        if statusUserId == userId {
-            return true
-        }
-
-        switch status.visibility {
-        case .mentioned:
-            if status.$directConversation.id != nil {
-                return try await StatusRecipient.query(on: context.db)
-                    .filter(\.$status.$id == status.requireID())
-                    .filter(\.$user.$id == userId)
-                    .first() != nil
-            }
-
-            return try await self.isMentioned(userId: userId, in: status, on: context)
-        case .followers:
-            let isFollower = try await Follow.query(on: context.db)
-                .filter(\.$source.$id == userId)
-                .filter(\.$target.$id == statusUserId)
-                .filter(\.$approved == true)
-                .first() != nil
-
-            if isFollower {
-                return true
-            }
-
-            return try await self.isMentioned(userId: userId, in: status, on: context)
-        case .public, .quietPublic:
-            return true
+        return try statuses.filter { status in
+            let id = try status.requireID()
+            return uncheckedIds.contains(id) == false || visibleIds.contains(id)
         }
     }
 
-    private func isMentioned(userId: Int64, in status: Status, on context: ExecutionContext) async throws -> Bool {
-        return try await UserStatus.query(on: context.db)
-            .filter(\.$status.$id == status.requireID())
-            .filter(\.$user.$id == userId)
-            .filter(\.$userStatusType == .mention)
-            .first() != nil
+    /// Applies the same audience check to a status and its original, including existing reblogs.
+    /// EXISTS keeps the original query's cardinality and can be used before pagination.
+    static func visibilityFilter(userId: Int64?, table: String = Status.schema) -> SQLQueryString {
+        let audience = Self.audienceFilter(table: table, userId: userId)
+        let originalAudience = Self.audienceFilter(table: "original", userId: userId)
+
+        return """
+            (\(audience) AND (
+                \(ident: table).\(ident: "reblogId") IS NULL OR EXISTS (
+                    SELECT 1 FROM \(ident: Status.schema) AS \(ident: "original")
+                    WHERE \(ident: "original").\(ident: "id") = \(ident: table).\(ident: "reblogId")
+                      AND \(ident: "original").\(ident: "reblogId") IS NULL
+                      AND \(originalAudience)
+                )
+            ))
+            """
+    }
+
+    /// Checks ownership, approved follower relationships and explicit recipients.
+    /// Historical mentions have no recipient rows. Unknown remote actors are matched by their canonical actor ID.
+    /// Direct conversations use recorded recipients rather than mention-based grants.
+    private static func audienceFilter(table: String, userId: Int64?) -> SQLQueryString {
+        let publicVisibility: SQLQueryString = """
+            \(ident: table).\(ident: "visibility") IN (
+                \(bind: StatusVisibility.public.rawValue), \(bind: StatusVisibility.quietPublic.rawValue))
+            """
+        guard let userId else {
+            return publicVisibility
+        }
+
+        return """
+            (\(publicVisibility)
+             OR \(ident: table).\(ident: "userId") = \(bind: userId)
+             OR (\(ident: table).\(ident: "visibility") = \(bind: StatusVisibility.followers.rawValue) AND EXISTS (
+                 SELECT 1 FROM \(ident: Follow.schema) AS f
+                 WHERE f.\(ident: "sourceId") = \(bind: userId)
+                   AND f.\(ident: "targetId") = \(ident: table).\(ident: "userId")
+                   AND f.\(ident: "approved") = \(bind: true)
+             ))
+             OR (\(ident: table).\(ident: "visibility") IN (
+                     \(bind: StatusVisibility.followers.rawValue), \(bind: StatusVisibility.mentioned.rawValue))
+                 AND \(ident: table).\(ident: "directConversationId") IS NULL AND EXISTS (
+                 SELECT 1 FROM \(ident: UserStatus.schema) AS m
+                 WHERE m.\(ident: "statusId") = \(ident: table).\(ident: "id")
+                   AND m.\(ident: "userId") = \(bind: userId)
+                   AND m.\(ident: "userStatusType") = \(bind: UserStatusType.mention.rawValue)
+             ))
+             OR (\(ident: table).\(ident: "visibility") = \(bind: StatusVisibility.followers.rawValue)
+                 AND \(ident: table).\(ident: "isLocal") = \(bind: false)
+                 AND \(ident: table).\(ident: "directConversationId") IS NULL AND EXISTS (
+                 SELECT 1 FROM \(ident: StatusActorRecipient.schema) AS ar
+                 JOIN \(ident: User.schema) AS recipient ON recipient.\(ident: "activityPubProfile") = ar.\(ident: "activityPubProfile")
+                 WHERE ar.\(ident: "statusId") = \(ident: table).\(ident: "id")
+                   AND recipient.\(ident: "id") = \(bind: userId)
+                   AND recipient.\(ident: "isLocal") = \(bind: false)
+                   AND recipient.\(ident: "deletedAt") IS NULL
+             ))
+             OR ((\(ident: table).\(ident: "visibility") = \(bind: StatusVisibility.followers.rawValue)
+                 OR (\(ident: table).\(ident: "visibility") = \(bind: StatusVisibility.mentioned.rawValue)
+                     AND \(ident: table).\(ident: "directConversationId") IS NOT NULL)) AND EXISTS (
+                 SELECT 1 FROM \(ident: StatusRecipient.schema) AS r
+                 WHERE r.\(ident: "statusId") = \(ident: table).\(ident: "id")
+                   AND r.\(ident: "userId") = \(bind: userId)
+             )))
+            """
     }
 
     func getOrginalStatus(id: Int64, on database: Database) async throws -> Status? {
@@ -2676,32 +3040,30 @@ final class StatusesService: StatusesServiceType {
         return try await self.get(id: reblogId, on: database)
     }
 
-    func getReblogStatus(id: Int64, userId: Int64, on database: Database) async throws -> Status? {
-        let status = try await Status.query(on: database)
-            .filter(\.$id == id)
-            .filter(\.$user.$id == userId)
-            .first()
-
-        // We have already reblog status Id.
-        if let status, status.$reblog.id != nil {
-            return try await self.get(id: status.requireID(), on: database)
-        }
-
-        // The request may identify another user's boost of the same original status.
-        guard let original = try await self.getOrginalStatus(id: id, on: database) else {
+    func getReblogStatus(id: Int64, userId: Int64, on context: ExecutionContext) async throws -> Status? {
+        guard let requested = try await Status.find(id, on: context.db) else {
             return nil
         }
 
-        let reblog = try await Status.query(on: database)
-            .filter(\.$reblog.$id == original.requireID())
-            .filter(\.$user.$id == userId)
-            .first()
+        // Users may always remove their own reblog, including after losing access to its original.
+        if requested.$reblog.id != nil, requested.$user.id == userId {
+            return try await self.get(id: id, on: context.db)
+        }
 
-        guard let reblog else {
+        // A foreign reblog is an alias for its original only when the viewer may see that reblog.
+        if requested.$reblog.id != nil, try await self.can(view: requested, userId: userId, on: context) == false {
+            throw EntityForbiddenError.statusForbidden
+        }
+
+        let originalId = requested.$reblog.id ?? id
+        guard let reblog = try await Status.query(on: context.db)
+            .filter(\.$reblog.$id == originalId)
+            .filter(\.$user.$id == userId)
+            .first() else {
             return nil
         }
 
-        return try await self.get(id: reblog.requireID(), on: database)
+        return try await self.get(id: reblog.requireID(), on: context.db)
     }
 
     /// Function is returning main status in chain of the comments. When status is already main status then nil is returned.
@@ -2710,7 +3072,7 @@ final class StatusesService: StatusesServiceType {
             return nil
         }
 
-        let ancestors = try await self.ancestors(for: id, on: context)
+        let ancestors = try await self.allAncestors(for: id, on: context)
         return ancestors.first
     }
 
@@ -2839,15 +3201,6 @@ final class StatusesService: StatusesServiceType {
             .filter(\.$status.$id == statusId)
             .all()
 
-        // We have to delete all notifications which mention that status (direct and thread-main references).
-        let notifications = try await Notification.query(on: database)
-            .group(.or) { group in
-                group
-                    .filter(\.$status.$id == statusId)
-                    .filter(\.$mainStatus.$id == statusId)
-            }
-            .all()
-
         // We have to delete all status histories.
         let statusHistories = try await StatusHistory.query(on: database)
             .filter(\.$orginalStatus.$id == statusId)
@@ -2868,13 +3221,6 @@ final class StatusesService: StatusesServiceType {
 
         let emojiHistories = try await StatusEmojiHistory.query(on: database)
             .filter(\.$statusHistory.$id ~~ statusHistoryIds)
-            .all()
-
-        // We have to delete notification markers which points to notification to delete.
-        // Maybe in the future we can figure out something more clever.
-        let notificationIds = try notifications.map { try $0.requireID() }
-        let notificationMarkers = try await NotificationMarker.query(on: database)
-            .filter(\.$notification.$id ~~ notificationIds)
             .all()
 
         // Delete all status ActivityPub events connected with status.
@@ -2973,7 +3319,18 @@ final class StatusesService: StatusesServiceType {
             try await statusTrending.delete(on: transaction)
             try await timelineMarkers.delete(on: transaction)
 
-            try await notificationMarkers.delete(on: transaction)
+            // Reload after deleting descendant statuses, including notifications tied to exact reblogs.
+            let notifications = try await Notification.query(on: transaction)
+                .group(.or) { group in
+                    group.filter(\.$status.$id == statusId)
+                    group.filter(\.$mainStatus.$id == statusId)
+                    group.filter(\.$reblogStatus.$id == statusId)
+                }
+                .all()
+            let notificationIds = try notifications.map { try $0.requireID() }
+            try await NotificationMarker.query(on: transaction)
+                .filter(\.$notification.$id ~~ notificationIds)
+                .delete()
             try await notifications.delete(on: transaction)
 
             try await status.hashtags.delete(on: transaction)
@@ -2998,6 +3355,7 @@ final class StatusesService: StatusesServiceType {
                     .filter(\.$visibility ~~ [.public, .quietPublic])
                     .filter(\.$user.$id == userId)
             }
+            .filter(.sql(embed: Self.visibilityFilter(userId: userId)))
             .sort(\.$createdAt, .descending)
             .with(\.$attachments) { attachment in
                 attachment.with(\.$originalFile)
@@ -3044,6 +3402,7 @@ final class StatusesService: StatusesServiceType {
     func statuses(linkableParams: LinkableParams, on context: ExecutionContext) async throws -> LinkableResult<Status> {
         var query = Status.query(on: context.db)
             .filter(\.$visibility ~~ [.public, .quietPublic])
+            .filter(.sql(embed: Self.visibilityFilter(userId: nil)))
             .sort(\.$createdAt, .descending)
             .with(\.$attachments) { attachment in
                 attachment.with(\.$originalFile)
@@ -3091,6 +3450,11 @@ final class StatusesService: StatusesServiceType {
     }
 
     func ancestors(for statusId: Int64, on context: ExecutionContext) async throws -> [Status] {
+        let statuses = try await self.allAncestors(for: statusId, on: context)
+        return try await self.visible(statuses: statuses, userId: context.userId, on: context)
+    }
+
+    private func allAncestors(for statusId: Int64, on context: ExecutionContext) async throws -> [Status] {
         guard let currentStatus = try await Status.query(on: context.db)
             .filter(\.$id == statusId)
             .first() else {
@@ -3112,14 +3476,7 @@ final class StatusesService: StatusesServiceType {
             }
 
             if let ancestor = try await self.get(id: currentStatusId, on: context.db) {
-                // Direct-message ancestors may have a different audience from the requested reply.
-                let isVisible = ancestor.$directConversation.id == nil ? true : try await self.can(view: ancestor,
-                                                                                                   userId: context.userId,
-                                                                                                   on: context)
-
-                if isVisible {
-                    list.insert(ancestor, at: 0)
-                }
+                list.insert(ancestor, at: 0)
                 currentReplyToStatusId = ancestor.$replyToStatus.id
             } else {
                 currentReplyToStatusId = nil
@@ -3132,7 +3489,8 @@ final class StatusesService: StatusesServiceType {
     func descendants(for statusId: Int64, on context: ExecutionContext) async throws -> [Status] {
         var visitedIds: Set<Int64> = [statusId]
 
-        return try await descendants(for: statusId, visitedIds: &visitedIds, on: context)
+        let statuses = try await descendants(for: statusId, visitedIds: &visitedIds, on: context)
+        return try await self.visible(statuses: statuses, userId: context.userId, on: context)
     }
 
     func unlist(statusId: Int64, on database: Database) async throws {
@@ -3141,20 +3499,62 @@ final class StatusesService: StatusesServiceType {
             .delete()
     }
 
-    func getStatusMentions(statusId: Int64, note: String?, on context: ExecutionContext) async -> [StatusMention] {
-        let activityPubDownloadUserService = context.services.activityPubDownloadUserService
+    func getStatusMentions(statusId: Int64,
+                           note: String?,
+                           on context: ExecutionContext) async -> (mentions: [StatusMention], userIds: Set<Int64>) {
         let userNames = note?.getUserNames() ?? []
-        var statusMentions: [StatusMention] = []
-
-        for userName in userNames {
-            let newStatusMentionId = context.services.snowflakeService.generate()
-
-            let user = try? await activityPubDownloadUserService.downloadIfMissing(userName: userName, on: context)
-            let statusMention = StatusMention(id: newStatusMentionId, statusId: statusId, userName: userName, userUrl: user?.url)
-            statusMentions.append(statusMention)
+        let normalizedNames = Set(userNames.map { $0.uppercased() })
+        guard normalizedNames.isEmpty == false else {
+            return ([], [])
         }
 
-        return statusMentions
+        // Resolve existing local and remote accounts together before attempting remote discovery.
+        let existingUsers = (try? await User.query(on: context.db)
+            .group(.or) { group in
+                group.filter(\.$userNameNormalized ~~ Array(normalizedNames))
+                group.filter(\.$accountNormalized ~~ Array(normalizedNames))
+            }
+            .field(\.$id)
+            .field(\.$userNameNormalized)
+            .field(\.$accountNormalized)
+            .field(\.$url)
+            .all()) ?? []
+
+        var resolvedUsers: [String: User] = [:]
+        var ambiguousNames: Set<String> = []
+        for user in existingUsers {
+            for name in Set([user.userNameNormalized, user.accountNormalized]).intersection(normalizedNames) {
+                if let resolved = resolvedUsers[name], resolved.id != user.id {
+                    ambiguousNames.insert(name)
+                } else {
+                    resolvedUsers[name] = user
+                }
+            }
+        }
+
+        let activityPubDownloadUserService = context.services.activityPubDownloadUserService
+        for name in normalizedNames.subtracting(resolvedUsers.keys).subtracting(ambiguousNames) {
+            if let originalName = userNames.first(where: { $0.uppercased() == name }),
+               let user = try? await activityPubDownloadUserService.downloadIfMissing(userName: originalName, on: context) {
+                resolvedUsers[name] = user
+            }
+        }
+
+        var statusMentions: [StatusMention] = []
+        var mentionedUserIds: Set<Int64> = []
+        for userName in userNames {
+            let normalizedName = userName.uppercased()
+            let user = ambiguousNames.contains(normalizedName) ? nil : resolvedUsers[normalizedName]
+            let newStatusMentionId = context.services.snowflakeService.generate()
+            let statusMention = StatusMention(id: newStatusMentionId, statusId: statusId, userName: userName, userUrl: user?.url)
+            statusMentions.append(statusMention)
+
+            if let userId = user?.id {
+                mentionedUserIds.insert(userId)
+            }
+        }
+
+        return (statusMentions, mentionedUserIds)
     }
 
     func getStatusHashtags(statusId: Int64, note: String?, on context: ExecutionContext) async -> [StatusHashtag] {
@@ -3667,14 +4067,13 @@ final class StatusesService: StatusesServiceType {
     }
 
     private func sendUpdateNotifications(for status: Status, on context: ExecutionContext) async throws {
-        let statusesService = context.services.statusesService
         let notificationsService = context.services.notificationsService
 
         let size = 100
         var page = 0
 
         // We have to download ancestors when status is comment (in notifications screen we can show main photo which is favourited).
-        let ancestors = try await statusesService.ancestors(for: status.requireID(), on: context)
+        let ancestors = try await self.allAncestors(for: status.requireID(), on: context)
 
         // We have to iterate by boosts and send update notifications.
         while true {
@@ -3779,9 +4178,7 @@ final class StatusesService: StatusesServiceType {
 
             unvisitedStatuses.append(status)
 
-            if try await self.can(view: status, userId: context.userId, on: context) {
-                statuses.append(status)
-            }
+            statuses.append(status)
         }
 
         // Traverse every branch, including replies hidden from the requesting user,

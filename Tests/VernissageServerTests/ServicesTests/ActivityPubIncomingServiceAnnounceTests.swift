@@ -171,7 +171,7 @@ struct ActivityPubIncomingServiceAnnounceTests {
                                    type: .announce,
                                    id: activityId,
                                    actor: .single(ActorDto(id: announcer.activityPubProfile)),
-                                   to: nil,
+                                   to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
                                    cc: nil,
                                    object: .single(ObjectDto(id: status.activityPubId)),
                                    summary: nil,
@@ -213,14 +213,67 @@ struct ActivityPubIncomingServiceAnnounceTests {
         #expect(refreshedStatus?.reblogsCount == 1, "Reblogs counter should be incremented only once.")
     }
 
+    @Test
+    func `Announce of another actor’s followers-only status should not create reblog`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "announcevisibilityowner")
+        let announcer = try await application.createUser(userName: "announcevisibilityactor", isLocal: false)
+        let attachment = try await application.createAttachment(user: owner)
+        defer {
+            application.clearFiles(attachments: [attachment])
+        }
+        let status = try await application.createStatus(user: owner, note: "Restricted photo",
+                                                        attachmentIds: [attachment.stringId()!], visibility: .followers)
+        _ = try await application.createFollow(sourceId: announcer.requireID(), targetId: owner.requireID(), approved: true)
+        let context = application.getQueueContext(queueName: QueueName(string: "ActivityPubSharedInboxJob"))
+        let request = self.createAnnounceRequest(activityId: announcer.activityPubProfile + "/activities/visibility",
+                                                 actorActivityPubId: announcer.activityPubProfile,
+                                                 object: ObjectDto(id: status.activityPubId))
+
+        // Act.
+        try await ActivityPubIncomingService().announce(activityPubRequest: request, on: context.executionContext)
+
+        // Assert.
+        #expect(try await application.getStatus(reblogId: status.requireID()) == nil)
+        let original = try #require(try await application.getStatus(id: status.requireID()))
+        #expect(original.reblogsCount == 0)
+    }
+
+    @Test
+    func `Followers-only announce of public status retains its restricted audience`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "announcepublicvisibilityowner")
+        let announcer = try await application.createUser(userName: "announcepublicvisibilityactor", isLocal: false)
+        announcer.userFollowers = "https://remote.example/collections/approved.json"
+        try await announcer.save(on: application.db)
+        let attachment = try await application.createAttachment(user: owner)
+        defer { application.clearFiles(attachments: [attachment]) }
+        let status = try await application.createStatus(user: owner, note: "Public photo", attachmentIds: [attachment.stringId()!])
+        let context = application.getQueueContext(queueName: QueueName(string: "ActivityPubSharedInboxJob"))
+        let request = self.createAnnounceRequest(activityId: announcer.activityPubProfile + "/activities/private-boost",
+                                                 actorActivityPubId: announcer.activityPubProfile,
+                                                 object: ObjectDto(id: status.activityPubId),
+                                                 to: .multiple([ActorDto(id: try #require(announcer.userFollowers))]))
+
+        // Act.
+        try await ActivityPubIncomingService().announce(activityPubRequest: request, on: context.executionContext)
+
+        // Assert.
+        let saved = try #require(try await application.getStatus(reblogId: status.requireID()))
+        #expect(saved.visibility == .followers)
+    }
+
     private func createAnnounceRequest(activityId: String,
                                        actorActivityPubId: String,
-                                       object: ObjectDto) -> ActivityPubRequestDto {
+                                       object: ObjectDto,
+                                       to: ComplexType<ActorDto> = .single(
+                                           ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")
+                                       )) -> ActivityPubRequestDto {
         let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")),
                                    type: .announce,
                                    id: activityId,
                                    actor: .single(ActorDto(id: actorActivityPubId)),
-                                   to: nil,
+                                   to: to,
                                    cc: nil,
                                    object: .single(object),
                                    summary: nil,

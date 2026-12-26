@@ -408,5 +408,74 @@ extension ControllersTests {
             let unused = try #require(try await Attachment.find(attachment.id, on: application.db))
             #expect(unused.$status.id == nil)
         }
+
+        @Test
+        func `Adding a mention to a followers-only status grants access immediately`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "addmentionowner")
+            let reader = try await application.createUser(userName: "addmentionreader")
+            let attachment = try await application.createAttachment(user: owner)
+            defer { application.clearFiles(attachments: [attachment]) }
+            let attachmentId = try #require(attachment.stringId())
+            let status = try await application.createStatus(user: owner, note: "Restricted", attachmentIds: [attachmentId], visibility: .followers)
+            let dto = StatusRequestDto(note: "Restricted @\(reader.userName)", visibility: .followers, sensitive: false, contentWarning: nil,
+                                       commentsDisabled: false, categoryId: nil, replyToStatusId: nil, attachmentIds: [attachmentId])
+
+            // Act.
+            _ = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                                                   to: "/statuses/\(status.requireID())", method: .PUT, data: dto, decodeTo: StatusDto.self)
+
+            // Assert.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/statuses/\(status.requireID())", method: .GET, decodeTo: StatusDto.self)
+            #expect(response.id == status.stringId())
+        }
+
+        @Test
+        func `Removing a mention from a followers-only status revokes access immediately`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "removementionowner")
+            let reader = try await application.createUser(userName: "removementionreader")
+            let attachment = try await application.createAttachment(user: owner)
+            defer { application.clearFiles(attachments: [attachment]) }
+            let attachmentId = try #require(attachment.stringId())
+            let status = try await application.createStatus(user: owner, note: "Restricted @\(reader.userName)",
+                                                            attachmentIds: [attachmentId], visibility: .followers)
+            let dto = StatusRequestDto(note: "Restricted", visibility: .followers, sensitive: false, contentWarning: nil,
+                                       commentsDisabled: false, categoryId: nil, replyToStatusId: nil, attachmentIds: [attachmentId])
+
+            // Act.
+            _ = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                                                   to: "/statuses/\(status.requireID())", method: .PUT, data: dto, decodeTo: StatusDto.self)
+
+            // Assert.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/statuses/\(status.requireID())", method: .GET)
+            #expect(response.status == .forbidden)
+            #expect(try await StatusRecipient.query(on: application.db).filter(\.$status.$id == status.requireID()).count() == 0)
+        }
+
+        @Test
+        func `Removing a legacy mention grant revokes access to an edited followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "legacymentioneditowner")
+            let reader = try await application.createUser(userName: "legacymentioneditreader")
+            let attachment = try await application.createAttachment(user: owner)
+            defer { application.clearFiles(attachments: [attachment]) }
+            let attachmentId = try #require(attachment.stringId())
+            let status = try await application.createStatus(user: owner, note: "Restricted", attachmentIds: [attachmentId], visibility: .followers)
+            _ = try await application.createUserStatus(type: .mention, user: reader, status: status)
+            let dto = StatusRequestDto(note: "Edited restricted", visibility: .followers, sensitive: false, contentWarning: nil,
+                                       commentsDisabled: false, categoryId: nil, replyToStatusId: nil, attachmentIds: [attachmentId])
+
+            // Act.
+            _ = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                                                   to: "/statuses/\(status.requireID())", method: .PUT, data: dto, decodeTo: StatusDto.self)
+
+            // Assert.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/statuses/\(status.requireID())", method: .GET)
+            #expect(response.status == .forbidden)
+        }
     }
 }

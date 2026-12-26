@@ -869,7 +869,7 @@ struct ActivityPubActorsController {
             throw EntityNotFoundError.statusNotFound
         }
 
-        guard [.public, .quietPublic].contains(status.visibility) else {
+        guard try await statusesService.can(view: status, userId: nil, on: request.executionContext) else {
             throw EntityForbiddenError.statusForbidden
         }
 

@@ -59,9 +59,14 @@ extension Application {
         return try await receiveSignedPrivateActivity(activity, sender: sender, inbox: inbox, invalidSignature: invalidSignature)
     }
 
-    func createRemoteDirectMessageUser() async throws -> User {
+    func createRemoteDirectMessageUser(activityPubProfile: String? = nil) async throws -> User {
         let user = try await createUser(userName: "apdm" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
                                        generateKeys: true, isLocal: false)
+        if let activityPubProfile {
+            user.activityPubProfile = activityPubProfile
+            user.activityPubProfileNormalized = activityPubProfile.uppercased()
+            user.userFollowers = activityPubProfile + "/followers"
+        }
         user.userInbox = user.activityPubProfile + "/inbox"
         user.sharedInbox = "http://localhost:8080/shared/inbox"
         try await user.save(on: db)

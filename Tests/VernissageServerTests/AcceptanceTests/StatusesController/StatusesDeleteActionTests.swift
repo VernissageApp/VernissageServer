@@ -857,6 +857,317 @@ extension ControllersTests {
         }
         
         @Test
+        func `Public Delete continues to reach known remote instances`() async throws {
+            // Arrange.
+            let author = try await application.createUser(userName: "publicdeleteowner", generateKeys: true)
+            let remote = try await application.createDirectMessageUser(isLocal: false)
+            let inbox = "https://publicdelete.example/inbox"
+            remote.sharedInbox = inbox
+            try await remote.save(on: application.db)
+            let status = try await application.createStatus(user: author, note: "Public", visibility: .public)
+            let loaded = try #require(try await application.services.statusesService.get(id: status.requireID(), on: application.db))
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: author.userName, password: "p@ssword"),
+                to: "/statuses/\(status.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let request = try #require(DirectMessageDeliveryURLProtocol.requests.first { $0.url?.absoluteString == inbox })
+            let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(request.httpBody))
+            #expect(activity.type == .delete)
+            #expect(activity.to?.actorIds() == ["https://www.w3.org/ns/activitystreams#Public"])
+            #expect(activity.object.objects().first?.id == status.activityPubId)
+        }
+
+        @Test
+        func `Followers-only Delete reaches only previously delivered inboxes after deletion`() async throws {
+            // Arrange.
+            let author = try await application.createUser(userName: "followersdeleteowner", generateKeys: true)
+            let formerFollower = try await application.createDirectMessageUser(isLocal: false)
+            let newcomer = try await application.createDirectMessageUser(isLocal: false)
+            let oldInbox = "https://former.example/shared-inbox"
+            let updatedInbox = "https://mentioned.example/inbox"
+            let failedInbox = "https://failed.example/inbox"
+            let pendingInbox = "https://pending.example/inbox"
+            formerFollower.sharedInbox = oldInbox
+            try await formerFollower.save(on: application.db)
+            newcomer.sharedInbox = "https://newcomer.example/shared-inbox"
+            try await newcomer.save(on: application.db)
+            _ = try await application.createFollow(sourceId: newcomer.requireID(), targetId: author.requireID(), approved: true)
+            let status = try await application.createStatus(user: author, note: "Restricted", visibility: .followers)
+            try await self.createDeliveryEvent(for: status, type: .create, items: [(oldInbox, true), (failedInbox, false), (pendingInbox, nil)])
+            try await self.createDeliveryEvent(for: status, type: .update, items: [(oldInbox, true), (updatedInbox, true)])
+            try await self.createDeliveryEvent(for: status, type: .like, items: [("https://unrelated.example/inbox", true)])
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let loaded = try #require(try await application.services.statusesService.get(id: status.requireID(), on: application.db))
+            let prepared = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let payload = try JSONDecoder().decode(StatusDeleteJobDto.self, from: JSONEncoder().encode(prepared))
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: author.userName, password: "p@ssword"),
+                to: "/statuses/\(status.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await application.getStatus(id: status.requireID()) == nil)
+            let requests = DirectMessageDeliveryURLProtocol.requests
+            #expect(requests.count == 2)
+            #expect(Set(requests.compactMap { $0.url?.absoluteString }) == Set([oldInbox, updatedInbox]))
+            for request in requests {
+                let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(request.httpBody))
+                #expect(activity.type == .delete)
+                #expect(activity.to?.actorIds() == [author.activityPubProfile + "/followers"])
+                #expect(activity.object.objects().first?.id == status.activityPubId)
+                #expect(activity.actor.actorIds() == [author.activityPubProfile])
+            }
+        }
+
+        @Test
+        func `Deleting a followers-only original reaches recipients of its earlier self-boost`() async throws {
+            // Arrange.
+            let author = try await application.createUser(userName: "selfboostoriginaldelete", generateKeys: true)
+            let original = try await application.createStatus(user: author, note: "Restricted original", visibility: .followers)
+            let reblog = try await application.createStatus(user: author, note: nil, visibility: .followers, reblogId: original.requireID())
+            let event = StatusActivityPubEvent(id: await ApplicationManager.shared.generateId(), statusId: try original.requireID(),
+                                               userId: try author.requireID(), type: .announce, eventContext: nil)
+            event.reblogStatusId = try reblog.requireID()
+            try await event.create(on: application.db)
+            let item = StatusActivityPubEventItem(id: await ApplicationManager.shared.generateId(), statusActivityPubEventId: try event.requireID(),
+                                                  url: "https://self-boost-original.example/inbox")
+            item.isSuccess = true
+            try await item.create(on: application.db)
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let loaded = try #require(try await application.services.statusesService.get(id: original.requireID(), on: application.db))
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: author.userName, password: "p@ssword"),
+                to: "/statuses/\(original.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await Status.find(original.requireID(), on: application.db) == nil)
+            #expect(try await Status.find(reblog.requireID(), on: application.db) == nil)
+            let requests = DirectMessageDeliveryURLProtocol.requests
+            #expect(requests.compactMap { $0.url?.absoluteString } == ["https://self-boost-original.example/inbox"])
+            let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(requests.first?.httpBody))
+            #expect(activity.type == .delete)
+            #expect(activity.object.objects().first?.id == original.activityPubId)
+        }
+
+        @Test
+        func `Deleting a followers boost without delivery history does not send any ActivityPub requests`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            let booster = try await application.createUser(userName: "localboostdelete", generateKeys: true)
+            let follower = try await application.createDirectMessageUser(isLocal: false)
+            _ = try await application.createFollow(sourceId: follower.requireID(), targetId: booster.requireID(), approved: true)
+            let boost = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let loaded = try #require(try await application.services.statusesService.get(id: boost.requireID(), on: application.db))
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: booster.userName, password: "p@ssword"),
+                to: "/statuses/\(boost.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await application.getStatus(id: boost.requireID()) == nil)
+            #expect(DirectMessageDeliveryURLProtocol.requests.isEmpty)
+        }
+
+        @Test
+        func `Deleting a previously federated followers-only boost retracts the Announce after deletion`() async throws {
+            // Arrange.
+            let author = try await application.createDirectMessageUser()
+            let booster = try await application.createUser(userName: "federatedboostdelete", generateKeys: true)
+            let original = try await application.createStatus(user: author, note: "Public original")
+            let reblog = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let event = StatusActivityPubEvent(id: await ApplicationManager.shared.generateId(), statusId: try original.requireID(),
+                                               userId: try booster.requireID(), type: .announce, eventContext: nil)
+            event.reblogStatusId = try reblog.requireID()
+            try await event.create(on: application.db)
+            let item = StatusActivityPubEventItem(id: await ApplicationManager.shared.generateId(), statusActivityPubEventId: try event.requireID(),
+                                                  url: "https://boost-delete.example/inbox")
+            item.isSuccess = true
+            try await item.create(on: application.db)
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let loaded = try #require(try await application.services.statusesService.get(id: reblog.requireID(), on: application.db))
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: booster.userName, password: "p@ssword"),
+                to: "/statuses/\(reblog.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await Status.find(reblog.requireID(), on: application.db) == nil)
+            let requests = DirectMessageDeliveryURLProtocol.requests
+            #expect(requests.compactMap { $0.url?.absoluteString } == ["https://boost-delete.example/inbox"])
+            let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(requests.first?.httpBody))
+            #expect(activity.type == .undo)
+            #expect(activity.to?.actorIds() == [booster.activityPubProfile + "/followers"])
+            #expect(activity.object.objects().first?.id == reblog.activityPubId + "/activity")
+        }
+
+        @Test
+        func `Deleting a historical followers-only boost retracts its unique previous Announce`() async throws {
+            // Arrange.
+            let author = try await application.createDirectMessageUser()
+            let booster = try await application.createUser(userName: "historicalboostdelete", generateKeys: true)
+            let original = try await application.createStatus(user: author, note: "Public original")
+            let reblog = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let event = StatusActivityPubEvent(id: await ApplicationManager.shared.generateId(), statusId: try original.requireID(),
+                                               userId: try booster.requireID(), type: .announce, eventContext: nil)
+            try await event.create(on: application.db)
+            let item = StatusActivityPubEventItem(id: await ApplicationManager.shared.generateId(), statusActivityPubEventId: try event.requireID(),
+                                                  url: "https://legacy-boost.example/inbox")
+            item.isSuccess = true
+            try await item.create(on: application.db)
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let loaded = try #require(try await application.services.statusesService.get(id: reblog.requireID(), on: application.db))
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: booster.userName, password: "p@ssword"),
+                to: "/statuses/\(reblog.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let requests = DirectMessageDeliveryURLProtocol.requests
+            #expect(requests.compactMap { $0.url?.absoluteString } == ["https://legacy-boost.example/inbox"])
+            let activity = try JSONDecoder().decode(ActivityDto.self, from: #require(requests.first?.httpBody))
+            #expect(activity.type == .undo)
+            #expect(activity.to?.actorIds() == [booster.activityPubProfile + "/followers"])
+        }
+
+        @Test
+        func `Deleting an old public boost of a restricted original does not broadcast Delete`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Restricted original", visibility: .followers)
+            let booster = try await application.createUser(userName: "legacyboostdelete", generateKeys: true)
+            let boost = try await application.createStatus(user: booster, note: nil, visibility: .public, reblogId: original.requireID())
+            let loaded = try #require(try await application.services.statusesService.get(id: boost.requireID(), on: application.db))
+            let context = application.getQueueContext(queueName: .statusDeleter)
+            let payload = try await application.services.activityPubOutgoingStatusService.prepareDeletePayload(status: loaded,
+                on: context.executionContext)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let previous = application.services.activityPubOutgoingStatusService
+            application.services.activityPubOutgoingStatusService = ActivityPubOutgoingStatusService(urlSession: session)
+            defer { application.services.activityPubOutgoingStatusService = previous }
+
+            // Act.
+            let response = try await application.sendRequest(as: .user(userName: booster.userName, password: "p@ssword"),
+                to: "/statuses/\(boost.requireID())", method: .DELETE)
+            try await StatusDeleterJob().dequeue(context, payload)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await application.getStatus(id: boost.requireID()) == nil)
+            #expect(DirectMessageDeliveryURLProtocol.requests.isEmpty)
+        }
+
+        @Test
+        func `Legacy Delete without visibility cannot fall back to public delivery`() async throws {
+            // Arrange.
+            let payload = StatusDeleteJobDto(userId: 1,
+                                             statusId: 2, activityPubStatusId: "https://example.com/status",
+                                             isDirectMessage: false, directMessage: nil)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let context = application.getQueueContext(queueName: .statusDeleter).executionContext
+            let service = ActivityPubOutgoingStatusService(urlSession: session)
+
+            // Act.
+            await #expect(throws: Abort.self) {
+                try await service.delete(basedOn: payload, on: context)
+            }
+
+            // Assert.
+            #expect(DirectMessageDeliveryURLProtocol.requests.isEmpty)
+        }
+
+        @Test
+        func `Restricted Delete without delivery snapshot cannot fall back to public delivery`() async throws {
+            // Arrange.
+            let payload = StatusDeleteJobDto(userId: 1, statusId: 2, activityPubStatusId: "https://example.com/status", isDirectMessage: false,
+                                             directMessage: nil, visibility: .followers)
+            let session = DirectMessageDeliveryURLProtocol.session()
+            defer { session.invalidateAndCancel() }
+            let context = application.getQueueContext(queueName: .statusDeleter).executionContext
+            let service = ActivityPubOutgoingStatusService(urlSession: session)
+
+            // Act.
+            await #expect(throws: Abort.self) {
+                try await service.delete(basedOn: payload, on: context)
+            }
+
+            // Assert.
+            #expect(DirectMessageDeliveryURLProtocol.requests.isEmpty)
+        }
+
+        private func createDeliveryEvent(for status: Status, type: StatusActivityPubEventType, items: [(String, Bool?)]) async throws {
+            let event = StatusActivityPubEvent(id: await ApplicationManager.shared.generateId(), statusId: try status.requireID(),
+                                               userId: status.$user.id, type: type, eventContext: nil)
+            try await event.create(on: application.db)
+            for (inbox, success) in items {
+                let item = StatusActivityPubEventItem(id: await ApplicationManager.shared.generateId(),
+                                                     statusActivityPubEventId: try event.requireID(), url: inbox)
+                item.isSuccess = success
+                try await item.create(on: application.db)
+            }
+        }
+
+        @Test
         func `Status should not be deleted for unauthorized user`() async throws {
             
             // Arrange.

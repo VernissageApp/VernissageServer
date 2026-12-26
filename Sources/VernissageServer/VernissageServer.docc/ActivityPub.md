@@ -292,6 +292,7 @@ Used properties:
 - `id` - unique id of the `Delete` activity.
 - `type` - must be `Delete`.
 - `actor` - actor that owns the deleted status.
+- `to` - public collection or the restricted deletion audience.
 - `object` - identifier (or tombstone object) of the status to delete.
 
 #### JSON+LD Example

@@ -15,6 +15,7 @@ enum StatusError: Error {
     case emailNotVerified
     case accountHasBeenMoved
     case cannotReblogMentionedStatus
+    case cannotReblogNonPublicStatus
     case cannotReblogComments
     case cannotAddCommentWithoutCommentedStatus
     case cannotDeleteStatus
@@ -32,7 +33,9 @@ enum StatusError: Error {
 extension StatusError: LocalizedTerminateError {
     var status: HTTPResponseStatus {
         switch self {
-        case .accountHasBeenMoved, .emailNotVerified, .cannotReblogMentionedStatus, .cannotReblogComments, .cannotUpdateOtherUserStatus, .cannotUpdateReblog, .maxLimitOfAttachmentsExceeded, .cannotPinNonPublicStatus, .cannotPinComment, .cannotPinReblog:
+        case .accountHasBeenMoved, .emailNotVerified, .cannotReblogMentionedStatus, .cannotReblogNonPublicStatus,
+            .cannotReblogComments, .cannotUpdateOtherUserStatus, .cannotUpdateReblog, .maxLimitOfAttachmentsExceeded,
+            .cannotPinNonPublicStatus, .cannotPinComment, .cannotPinReblog:
             return .forbidden
         case .statusCreationTooFrequent:
             return .tooManyRequests
@@ -52,6 +55,7 @@ extension StatusError: LocalizedTerminateError {
         case .emailNotVerified: return "User email has not been verified."
         case .accountHasBeenMoved: return "Account has been moved and cannot create new statuses."
         case .cannotReblogMentionedStatus: return "Cannot reblog status with mentioned visibility."
+        case .cannotReblogNonPublicStatus: return "Cannot reblog non-public status."
         case .cannotReblogComments: return "Cannot reblog comments."
         case .cannotAddCommentWithoutCommentedStatus: return "Cannot add comment without commented status."
         case .cannotDeleteStatus: return "Error occurred while deleting status."
@@ -91,6 +95,7 @@ extension StatusError: LocalizedTerminateError {
         case .emailNotVerified: return "emailNotVerified"
         case .accountHasBeenMoved: return "accountHasBeenMoved"
         case .cannotReblogMentionedStatus: return "cannotReblogMentionedStatus"
+        case .cannotReblogNonPublicStatus: return "cannotReblogNonPublicStatus"
         case .cannotReblogComments: return "cannotReblogComments"
         case .cannotAddCommentWithoutCommentedStatus: return "cannotAddCommentWithoutCommentedStatus"
         case .cannotDeleteStatus: return "cannotDeleteStatus"

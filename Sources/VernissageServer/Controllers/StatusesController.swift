@@ -703,6 +703,10 @@ struct StatusesController {
             }
             
             let statusServices = request.application.services.statusesService
+            guard try await statusServices.can(view: status, userId: nil, on: request.executionContext) else {
+                throw EntityNotFoundError.statusNotFound
+            }
+
             return await statusServices.convertToDto(status: status,
                                                      attachments: status.attachments,
                                                      attachUserInteractions: true,
@@ -1185,17 +1189,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        guard let status = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db) else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let status = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try status.requireID()
-        
-        // Visible for authorized or public statuses.
-        let statusServices = request.application.services.statusesService
-        let canView = try await statusServices.can(view: status, userId: request.userId, on: request.executionContext)
-        guard canView else {
-            throw request.userId == nil ? Abort(.unauthorized) : EntityForbiddenError.statusForbidden
-        }
         
         let ancestors = try await statusesService.ancestors(for: statusId, on: request.executionContext)
         let descendants = try await statusesService.descendants(for: statusId, on: request.executionContext)
@@ -1433,7 +1428,8 @@ struct StatusesController {
     /// - Throws: `EntityNotFoundError.statusNotFound` if status not exists.
     /// - Throws: `EntityForbiddenError.statusForbidden` if access to status is forbidden.
     /// - Throws: `StatusError.cannotReblogComments` if reblogged status is a comment.
-    /// - Throws: `StatusError.cannotReblogMentionedStatus` if reblogged status has mentioned visibility.
+    /// - Throws: `StatusError.cannotReblogMentionedStatus` if the original status has mentioned visibility.
+    /// - Throws: `StatusError.cannotReblogNonPublicStatus` if the original status has followers-only visibility.
     @Sendable
     func reblog(request: Request) async throws -> StatusDto {
         let authorizationPayloadId = try request.requireUserId()
@@ -1452,10 +1448,7 @@ struct StatusesController {
         
         // We have to reblog orginal status, even when we get here already reblogged status.
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeReblog = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db)
-        guard let statusFromDatabaseBeforeReblog else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let statusFromDatabaseBeforeReblog = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try statusFromDatabaseBeforeReblog.requireID()
 
         // We cannot reblogs comments (there is no place wehere we can see them).
@@ -1463,19 +1456,20 @@ struct StatusesController {
             throw StatusError.cannotReblogComments
         }
         
-        // We have to verify if user have access to the status (it's not only for mentioned).
-        let canView = try await statusesService.can(view: statusFromDatabaseBeforeReblog, userId: authorizationPayloadId, on: request.executionContext)
-        guard canView else {
-            throw EntityForbiddenError.statusForbidden
-        }
-        
-        // Even if user have access to mentioned status, he/she shouldn't reblog it.
-        guard statusFromDatabaseBeforeReblog.visibility != .mentioned else {
-            throw StatusError.cannotReblogMentionedStatus
+        let reblogRequestDto = try request.content.decode(ReblogRequestDto?.self)
+        let requestedVisibility = (reblogRequestDto?.visibility ?? .public).translate()
+
+        // An author's self-boost cannot make a followers-only original public.
+        let visibility: StatusVisibility = statusFromDatabaseBeforeReblog.visibility == .followers && requestedVisibility.isPublic
+            ? .followers : requestedVisibility
+        guard statusFromDatabaseBeforeReblog.canReblog(by: authorizationPayloadId, visibility: visibility) else {
+            if statusFromDatabaseBeforeReblog.visibility == .mentioned || requestedVisibility == .mentioned {
+                throw StatusError.cannotReblogMentionedStatus
+            }
+            throw StatusError.cannotReblogNonPublicStatus
         }
 
         let baseAddress = request.application.settings.cached?.baseAddress ?? ""
-        let reblogRequestDto = try request.content.decode(ReblogRequestDto?.self)
         let newStatusId = request.application.services.snowflakeService.generate()
 
         let status = Status(id: newStatusId,
@@ -1486,22 +1480,24 @@ struct StatusesController {
                             userName: user.userName,
                             application: request.applicationName,
                             categoryId: nil,
-                            visibility: (reblogRequestDto?.visibility ?? .public).translate(),
+                            visibility: visibility,
                             reblogId: statusId,
                             publishedAt: Date())
         
-        // Save status and recalculate reblogs count.
-        try await status.create(on: request.db)
-        try await statusesService.updateReblogsCount(for: statusId, on: request.db)
+        // The original author is an explicit recipient of a restricted boost, as in Mastodon.
+        try await request.db.transaction { database in
+            try await status.create(on: database)
+            if visibility == .followers {
+                try await statusesService.createRecipients(status: status,
+                    recipients: ([statusFromDatabaseBeforeReblog.$user.id], []),
+                    on: request.executionContext.with(transaction: database))
+            }
+            try await statusesService.updateReblogsCount(for: statusId, on: database)
+        }
         
         // Add new notification.
         let notificationsService = request.application.services.notificationsService
-        try await notificationsService.create(type: .reblog,
-                                              to: statusFromDatabaseBeforeReblog.user,
-                                              by: authorizationPayloadId,
-                                              statusId: statusFromDatabaseBeforeReblog.requireID(),
-                                              mainStatusId: nil,
-                                              on: request.executionContext)
+        try await notificationsService.createReblog(reblog: status, original: statusFromDatabaseBeforeReblog, on: request.executionContext)
         
         try await request
             .queues(.statusReblogger)
@@ -1627,7 +1623,9 @@ struct StatusesController {
         
         // We have to unreblog reblog status, even when we get here orginal status.
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeUnreblog = try await statusesService.getReblogStatus(id: statusId, userId: authorizationPayloadId, on: request.db)
+        let statusFromDatabaseBeforeUnreblog = try await statusesService.getReblogStatus(id: statusId,
+                                                                                         userId: authorizationPayloadId,
+                                                                                         on: request.executionContext)
         guard let statusFromDatabaseBeforeUnreblog else {
             throw EntityNotFoundError.statusNotFound
         }
@@ -1638,35 +1636,49 @@ struct StatusesController {
             throw EntityNotFoundError.statusNotFound
         }
         
-        // Delete reblog status from database.
-        try await statusesService.delete(id: statusFromDatabaseBeforeUnreblog.requireID(), on: request.executionContext)
-        try await statusesService.updateReblogsCount(for: mainStatusId, on: request.db)
-        
-        // Delete notification about reblog.
+        // Snapshot destinations while the reblog still exists. Undo must not reveal a private boost to new followers.
+        let visibility = mainStatus.reblogRetractionVisibility(by: authorizationPayloadId, visibility: statusFromDatabaseBeforeUnreblog.visibility)
+        let recipientInboxes: [String]? = if visibility == .followers {
+            try await statusesService.reblogDeliveryInboxes(for: statusFromDatabaseBeforeUnreblog, on: request.executionContext)
+        } else {
+            nil
+        }
+
+        // Remove the notification and reblog together so the notification marker remains consistent.
         let notificationsService = request.application.services.notificationsService
-        try await notificationsService.delete(type: .reblog,
-                                              to: mainStatus.$user.id,
-                                              by: authorizationPayloadId,
-                                              statusId: mainStatusId,
-                                              on: request.db)
-        
-        let activityPubUnreblogDto = try ActivityPubUnreblogDto(activityPubStatusId: statusFromDatabaseBeforeUnreblog.activityPubId,
-                                                                activityPubProfile: statusFromDatabaseBeforeUnreblog.user.activityPubProfile,
-                                                                published: statusFromDatabaseBeforeUnreblog.createdAt ?? Date(),
-                                                                activityPubReblogProfile: mainStatus.user.activityPubProfile,
-                                                                activityPubReblogStatusId: mainStatus.activityPubId,
-                                                                statusId: statusFromDatabaseBeforeUnreblog.requireID(),
-                                                                userId: authorizationPayloadId,
-                                                                orginalStatusId: mainStatusId)
-        
-        try await request
-            .queues(.statusUnreblogger)
-            .dispatch(StatusUnrebloggerJob.self, activityPubUnreblogDto, maxRetryCount: 3)
-        
+        try await request.db.transaction { database in
+            try await notificationsService.deleteReblog(reblog: statusFromDatabaseBeforeUnreblog, original: mainStatus, on: database)
+            try await statusesService.delete(id: statusFromDatabaseBeforeUnreblog.requireID(),
+                on: request.executionContext.with(transaction: database))
+            try await statusesService.updateReblogsCount(for: mainStatusId, on: database)
+        }
+
+        if let visibility, recipientInboxes?.isEmpty != true {
+            let activityPubUnreblogDto = try ActivityPubUnreblogDto(activityPubStatusId: statusFromDatabaseBeforeUnreblog.activityPubId,
+                                                                    activityPubProfile: statusFromDatabaseBeforeUnreblog.user.activityPubProfile,
+                                                                    published: statusFromDatabaseBeforeUnreblog.createdAt ?? Date(),
+                                                                    activityPubReblogProfile: mainStatus.user.activityPubProfile,
+                                                                    activityPubReblogStatusId: mainStatus.activityPubId,
+                                                                    statusId: statusFromDatabaseBeforeUnreblog.requireID(),
+                                                                    userId: authorizationPayloadId,
+                                                                    orginalStatusId: mainStatusId,
+                                                                    visibility: visibility,
+                                                                    recipientInboxes: recipientInboxes)
+
+            try await request
+                .queues(.statusUnreblogger)
+                .dispatch(StatusUnrebloggerJob.self, activityPubUnreblogDto, maxRetryCount: 3)
+        }
+
         // Prepare and return status.
         let statusFromDatabaseAfterUnreblog = try await statusesService.get(id: mainStatusId, on: request.db)
         guard let statusFromDatabaseAfterUnreblog else {
             throw EntityNotFoundError.statusNotFound
+        }
+
+        guard try await statusesService.can(view: statusFromDatabaseAfterUnreblog,
+            userId: authorizationPayloadId, on: request.executionContext) else {
+            throw EntityForbiddenError.statusForbidden
         }
 
         return await statusesService.convertToDto(status: statusFromDatabaseAfterUnreblog,
@@ -1746,15 +1758,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        guard let status = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db) else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let status = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try status.requireID()
-        
-        // Visible for authorized or public statuses.
-        if request.userId == nil && [.public, .quietPublic].contains(status.visibility) == false {
-            throw Abort(.unauthorized)
-        }
         
         let executionContext = request.executionContext
         let linkableUsers = try await statusesService.reblogged(statusId: statusId, linkableParams: linkableParams, on: executionContext)
@@ -1850,17 +1855,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeFavourite = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db)
-        guard let statusFromDatabaseBeforeFavourite else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let statusFromDatabaseBeforeFavourite = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try statusFromDatabaseBeforeFavourite.requireID()
-        
-        // We have to verify if user have access to the status (it's not only for mentioned).
-        let canView = try await statusesService.can(view: statusFromDatabaseBeforeFavourite, userId: authorizationPayloadId, on: request.executionContext)
-        guard canView else {
-            throw EntityForbiddenError.statusForbidden
-        }
         
         if try await StatusFavourite.query(on: request.db)
             .filter(\.$user.$id == authorizationPayloadId)
@@ -1992,17 +1988,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeUnfavourite = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db)
-        guard let statusFromDatabaseBeforeUnfavourite else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let statusFromDatabaseBeforeUnfavourite = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try statusFromDatabaseBeforeUnfavourite.requireID()
-        
-        // We have to verify if user have access to the status (it's not only for mentioned).
-        let canView = try await statusesService.can(view: statusFromDatabaseBeforeUnfavourite, userId: authorizationPayloadId, on: request.executionContext)
-        guard canView else {
-            throw EntityForbiddenError.statusForbidden
-        }
         
         if let statusFavourite = try await StatusFavourite.query(on: request.db)
             .filter(\.$user.$id == authorizationPayloadId)
@@ -2116,15 +2103,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        guard let status = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db) else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let status = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try status.requireID()
-        
-        // Visible for authorized or public statuses.
-        if request.userId == nil && [.public, .quietPublic].contains(status.visibility) == false {
-            throw Abort(.unauthorized)
-        }
         
         let executionContext = request.executionContext
         let linkableUsers = try await statusesService.favourited(statusId: statusId, linkableParams: linkableParams, on: executionContext)
@@ -2247,17 +2227,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeBookmark = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db)
-        guard let statusFromDatabaseBeforeBookmark else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let statusFromDatabaseBeforeBookmark = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try statusFromDatabaseBeforeBookmark.requireID()
-        
-        // We have to verify if user have access to the status (it's not only for mentioned).
-        let canView = try await statusesService.can(view: statusFromDatabaseBeforeBookmark, userId: authorizationPayloadId, on: request.executionContext)
-        guard canView else {
-            throw EntityForbiddenError.statusForbidden
-        }
         
         if try await StatusBookmark.query(on: request.db)
             .filter(\.$user.$id == authorizationPayloadId)
@@ -2386,17 +2357,8 @@ struct StatusesController {
         }
         
         let statusesService = request.application.services.statusesService
-        let statusFromDatabaseBeforeUnbookmark = try await statusesService.getOrginalStatus(id: requestedStatusId, on: request.db)
-        guard let statusFromDatabaseBeforeUnbookmark else {
-            throw EntityNotFoundError.statusNotFound
-        }
+        let statusFromDatabaseBeforeUnbookmark = try await self.getVisibleOriginalStatus(id: requestedStatusId, on: request)
         let statusId = try statusFromDatabaseBeforeUnbookmark.requireID()
-        
-        // We have to verify if user have access to the status (it's not only for mentioned).
-        let canView = try await statusesService.can(view: statusFromDatabaseBeforeUnbookmark, userId: authorizationPayloadId, on: request.executionContext)
-        guard canView else {
-            throw EntityForbiddenError.statusForbidden
-        }
         
         if let statusBookmark = try await StatusBookmark.query(on: request.db)
             .filter(\.$user.$id == authorizationPayloadId)
@@ -3107,6 +3069,28 @@ struct StatusesController {
         )
     }
     
+    /// Checks the requested status, including a possible reblog, before resolving its original.
+    private func getVisibleOriginalStatus(id: Int64, on request: Request) async throws -> Status {
+        let statusesService = request.application.services.statusesService
+        guard let status = try await statusesService.get(id: id, on: request.db) else {
+            throw EntityNotFoundError.statusNotFound
+        }
+
+        guard try await statusesService.can(view: status, userId: request.userId, on: request.executionContext) else {
+            throw request.userId == nil ? Abort(.unauthorized) : EntityForbiddenError.statusForbidden
+        }
+
+        guard let originalId = status.$reblog.id else {
+            return status
+        }
+
+        guard let original = try await statusesService.get(id: originalId, on: request.db), original.$reblog.id == nil else {
+            throw EntityNotFoundError.statusNotFound
+        }
+
+        return original
+    }
+
     /// Keeps direct-message creation and replies on endpoints that record explicit recipients and inbox state.
     private func validateStandardStatusRequest(_ dto: StatusRequestDto, on request: Request) async throws {
         guard dto.visibility != .mentioned else {

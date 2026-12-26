@@ -43,6 +43,7 @@ struct ActivityPubIncomingServiceUndoTests {
                                           type: .announce,
                                           id: remote.activityPubProfile + "/activities/" + UUID().uuidString,
                                           actor: .single(ActorDto(id: remote.activityPubProfile)),
+                                          to: .single(ActorDto(id: "https://www.w3.org/ns/activitystreams#Public")),
                                           object: .single(ObjectDto(id: original.activityPubId)),
                                           summary: nil,
                                           signature: nil)
@@ -118,6 +119,34 @@ struct ActivityPubIncomingServiceUndoTests {
         #expect(try await StatusFavourite.find(favourite.requireID(), on: application.db) == nil)
         #expect(try await application.getStatus(id: original.requireID())?.favouritesCount == 0)
         #expect(try await application.getStatus(id: boost.requireID())?.favouritesCount == 0)
+    }
+
+
+    @Test
+    func `Undo Announce cannot resolve an inaccessible foreign followers-only boost`() async throws {
+        // Arrange.
+        let owner = try await application.createDirectMessageUser()
+        let booster = try await application.createDirectMessageUser()
+        let remote = try await application.createRemoteDirectMessageUser()
+        let original = try await application.createStatus(user: owner, note: "Public original")
+        let hidden = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+        let own = try await application.createStatus(user: remote, note: nil, isLocal: false, reblogId: original.requireID())
+        let announce = AnnouceDto(id: remote.activityPubProfile + "/announce", published: nil,
+                                 actor: .single(ActorDto(id: remote.activityPubProfile)), to: nil, cc: nil,
+                                 object: .single(ObjectDto(id: hidden.activityPubId)))
+        let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .undo,
+                                   id: remote.activityPubProfile + "/undo", actor: .single(ActorDto(id: remote.activityPubProfile)),
+                                   object: .single(ObjectDto(id: announce.id, type: .announce, object: announce)), summary: nil, signature: nil)
+        let request = ActivityPubRequestDto(activity: activity, headers: [:], bodyHash: nil, bodyValue: "{}",
+                                            httpMethod: .post, httpPath: .sharedInbox, receivedAt: Date())
+        let context = application.getQueueContext(queueName: .apStatus).executionContext
+
+        // Act.
+        try await ActivityPubIncomingService().undo(activityPubRequest: request, on: context)
+
+        // Assert.
+        #expect(try await application.getStatus(id: own.requireID()) != nil)
+        #expect(try await application.getStatus(id: hidden.requireID()) != nil)
     }
 
 }

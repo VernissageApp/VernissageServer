@@ -115,6 +115,19 @@ extension String {
         return URLComponents(string: self)?.host ?? ""
     }
     
+    /// Checks the HTTP origin of ActivityPub identifiers, including implicit default ports.
+    func hasSameOrigin(as other: String) -> Bool {
+        guard let object = URL(string: self), let actor = URL(string: other),
+              let scheme = object.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              scheme == actor.scheme?.lowercased(), let host = object.host?.lowercased(),
+              host == actor.host?.lowercased() else {
+            return false
+        }
+
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (object.port ?? defaultPort) == (actor.port ?? defaultPort)
+    }
+
     var fileName: String {
         return String(self.split(separator: "/").last ?? "")
     }

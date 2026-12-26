@@ -62,5 +62,32 @@ extension ControllersTests {
             // Assert.
             #expect(response.status == HTTPResponseStatus.unauthorized, "Response http status code should be unauthorized (401).")
         }
+
+        @Test
+        func `Unread notification count excludes hidden legacy reblogs`() async throws {
+            // Arrange.
+            let owner = try await application.createDirectMessageUser()
+            let booster = try await application.createDirectMessageUser()
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            let markerNotification = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .follow,
+                to: try owner.requireID(), by: try booster.requireID())
+            try await markerNotification.create(on: application.db)
+            _ = try await application.createNotificationMarker(user: owner, notification: markerNotification)
+            _ = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: original.requireID())
+            let hidden = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .reblog,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID())
+            try await hidden.create(on: application.db)
+            let visible = VernissageServer.Notification(id: await ApplicationManager.shared.generateId(), notificationType: .favourite,
+                to: try owner.requireID(), by: try booster.requireID(), statusId: try original.requireID())
+            try await visible.create(on: application.db)
+
+            // Act.
+            let result = try await application.getResponse(as: .user(userName: owner.userName, password: "p@ssword"),
+                to: "/notifications/count", method: .GET, decodeTo: NotificationsCountDto.self)
+
+            // Assert.
+            #expect(result.amount == 1)
+        }
+
     }
 }

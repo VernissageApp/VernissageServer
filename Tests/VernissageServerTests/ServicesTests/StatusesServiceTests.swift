@@ -7,6 +7,7 @@
 @testable import VernissageServer
 @testable import ActivityPubKit
 import Vapor
+import Fluent
 import Testing
 import Queues
 
@@ -416,6 +417,7 @@ struct StatusesServiceTests {
         _ = try await statusesService.create(basedOn: noteDto,
                                              userId: remoteCommentAuthor.requireID(),
                                              visibility: .public,
+                                             recipients: ([], []),
                                              on: queueContext.executionContext)
 
         // Assert.
@@ -492,7 +494,9 @@ struct StatusesServiceTests {
         
         // Act.
         let queueContext = application.getQueueContext(queueName: QueueName(string: "ActivityPubSharedInboxJob"))
-        let statusAfterUpdate = try await statusesService.update(status: statusFromDatabase!, basedOn: noteDto, on: queueContext.executionContext)
+        let statusAfterUpdate = try await statusesService.update(status: statusFromDatabase!,
+                                                                 basedOn: noteDto, recipients: nil,
+                                                                 on: queueContext.executionContext)
         let updatedAttachment = try #require(statusAfterUpdate.attachments.first)
         let updatedOriginalFileUrl = URL(fileURLWithPath: "\(application.directory.workingDirectory)/Public/storage/\(updatedAttachment.originalFile.fileName)")
         let updatedSmallFileUrl = URL(fileURLWithPath: "\(application.directory.workingDirectory)/Public/storage/\(updatedAttachment.smallFile.fileName)")
@@ -610,7 +614,8 @@ struct StatusesServiceTests {
         
         // Act.
         let queueContext = application.getQueueContext(queueName: QueueName(string: "ActivityPubSharedInboxJob"))
-        let updatedStatus = try await statusesService.update(status: statusFromDatabase!, basedOn: noteDto, on: queueContext.executionContext)
+        let updatedStatus = try await statusesService.update(status: statusFromDatabase!,
+            basedOn: noteDto, recipients: nil, on: queueContext.executionContext)
         let statusReloaded = try await statusesService.get(id: updatedStatus.requireID(), on: application.db)
         let updatedAttachment = try #require(statusReloaded?.attachments.first)
         let updatedOriginalFileUrl = URL(fileURLWithPath: "\(application.directory.workingDirectory)/Public/storage/\(updatedAttachment.originalFile.fileName)")
@@ -636,5 +641,174 @@ struct StatusesServiceTests {
         #expect(returnedExifData.film == "Kodak Gold 200")
         #expect(returnedExifData.scanner == "Epson V850")
         #expect(returnedExifData.chemistry == "C-41")
+    }
+
+    @Test
+    func `Followers-only note addresses the author's followers without public addressing`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "federationvisibilityowner")
+        let parentOwner = try await application.createUser(userName: "federationvisibilityparent")
+        let parent = try await application.createStatus(user: parentOwner, note: "Parent")
+        let restricted = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+        restricted.$replyToStatus.id = parent.id
+        try await restricted.save(on: application.db)
+        let service = application.services.statusesService
+        let loaded = try #require(try await service.get(id: restricted.requireID(), on: application.db))
+        let loadedParent = try #require(try await service.get(id: parent.requireID(), on: application.db))
+        let context = application.getQueueContext(queueName: .apStatus)
+
+        // Act.
+        let note = try await service.note(basedOn: loaded, replyToStatus: loadedParent, on: context.executionContext)
+
+        // Assert.
+        #expect(note.to?.actorIds() == [owner.activityPubProfile + "/followers"])
+        #expect(note.cc?.actorIds() == [])
+    }
+
+    @Test
+    func `Followers-only reply schedules delivery to its own approved remote followers`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "federationreplyowner")
+        let parentOwner = try await application.createUser(userName: "federationreplyparent")
+        let follower = try await application.createDirectMessageUser(isLocal: false)
+        let outsider = try await application.createDirectMessageUser(isLocal: false)
+        outsider.sharedInbox = "https://visibility-outsider.example/shared/inbox"
+        try await outsider.save(on: application.db)
+        _ = try await application.createFollow(sourceId: follower.requireID(), targetId: owner.requireID(), approved: true)
+        _ = try await application.createFollow(sourceId: outsider.requireID(), targetId: parentOwner.requireID(), approved: true)
+        let parent = try await application.createStatus(user: parentOwner, note: "Parent")
+        let restricted = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+        restricted.$replyToStatus.id = parent.id
+        try await restricted.save(on: application.db)
+        let context = application.getQueueContext(queueName: .statusSender)
+
+        // Act.
+        try await StatusCreaterJob().dequeue(context, restricted.requireID())
+
+        // Assert.
+        let event = try #require(try await StatusActivityPubEvent.query(on: application.db)
+            .filter(\.$status.$id == restricted.requireID())
+            .filter(\.$type == .create)
+            .with(\.$statusActivityPubEventItems)
+            .first())
+        let inbox = try #require(follower.sharedInbox ?? follower.userInbox)
+        #expect(event.statusActivityPubEventItems.map(\.url) == [inbox])
+    }
+
+    @Test
+    func `Removing a restricted reblog without a delivery snapshot does not schedule an unannounce event`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "localundooriginal")
+        let booster = try await application.createUser(userName: "localundobooster")
+        let follower = try await application.createDirectMessageUser(isLocal: false)
+        _ = try await application.createFollow(sourceId: follower.requireID(), targetId: booster.requireID(), approved: true)
+        let status = try await application.createStatus(user: owner, note: "Public original")
+        let reblog = try await application.createStatus(user: booster, note: nil, visibility: .followers, reblogId: status.requireID())
+        let payload = try ActivityPubUnreblogDto(activityPubStatusId: reblog.activityPubId, activityPubProfile: booster.activityPubProfile,
+                                                published: Date(), activityPubReblogProfile: owner.activityPubProfile,
+                                                activityPubReblogStatusId: status.activityPubId, statusId: reblog.requireID(),
+                                                userId: booster.requireID(), orginalStatusId: status.requireID(), visibility: .followers)
+        let context = application.getQueueContext(queueName: .statusUnreblogger)
+
+        // Act.
+        try await StatusUnrebloggerJob().dequeue(context, payload)
+
+        // Assert.
+        let count = try await StatusActivityPubEvent.query(on: application.db)
+            .filter(\.$status.$id == status.requireID()).filter(\.$type == .unannounce).count()
+        #expect(count == 0)
+    }
+
+    @Test
+    func `Removing a public reblog schedules an unannounce event`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "publicundooriginal")
+        let booster = try await application.createUser(userName: "publicundobooster")
+        let follower = try await application.createDirectMessageUser(isLocal: false)
+        _ = try await application.createFollow(sourceId: follower.requireID(), targetId: booster.requireID(), approved: true)
+        let status = try await application.createStatus(user: owner, note: "Public original")
+        let reblog = try await application.createStatus(user: booster, note: nil, reblogId: status.requireID())
+        let payload = try ActivityPubUnreblogDto(activityPubStatusId: reblog.activityPubId, activityPubProfile: booster.activityPubProfile,
+                                                published: Date(), activityPubReblogProfile: owner.activityPubProfile,
+                                                activityPubReblogStatusId: status.activityPubId, statusId: reblog.requireID(),
+                                                userId: booster.requireID(), orginalStatusId: status.requireID(), visibility: .public)
+        let context = application.getQueueContext(queueName: .statusUnreblogger)
+
+        // Act.
+        try await StatusUnrebloggerJob().dequeue(context, payload)
+
+        // Assert.
+        let event = try #require(try await StatusActivityPubEvent.query(on: application.db)
+            .filter(\.$status.$id == status.requireID()).filter(\.$type == .unannounce)
+            .with(\.$statusActivityPubEventItems).first())
+        let inbox = try #require(follower.sharedInbox ?? follower.userInbox)
+        #expect(event.statusActivityPubEventItems.map(\.url) == [inbox])
+    }
+
+    @Test
+    func `Legacy public undo payload without visibility is still supported`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "legacyundooriginal")
+        let booster = try await application.createUser(userName: "legacyundobooster")
+        let status = try await application.createStatus(user: owner, note: "Public original")
+        let reblog = try await application.createStatus(user: booster, note: nil, reblogId: status.requireID())
+        let payload = try ActivityPubUnreblogDto(activityPubStatusId: reblog.activityPubId, activityPubProfile: booster.activityPubProfile,
+                                                published: Date(), activityPubReblogProfile: owner.activityPubProfile,
+                                                activityPubReblogStatusId: status.activityPubId, statusId: reblog.requireID(),
+                                                userId: booster.requireID(), orginalStatusId: status.requireID())
+        let decoded = try JSONDecoder().decode(ActivityPubUnreblogDto.self, from: JSONEncoder().encode(payload))
+        let context = application.getQueueContext(queueName: .statusUnreblogger)
+
+        // Act.
+        try await StatusUnrebloggerJob().dequeue(context, decoded)
+
+        // Assert.
+        #expect(decoded.visibility == nil)
+        let count = try await StatusActivityPubEvent.query(on: application.db)
+            .filter(\.$status.$id == status.requireID()).filter(\.$type == .unannounce).count()
+        #expect(count == 1)
+    }
+
+    @Test
+    func `Followers-only Note includes an explicitly mentioned remote actor in its audience`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "federatedmentionowner")
+        let recipient = try await application.createDirectMessageUser(isLocal: false)
+        let attachment = try await application.createAttachment(user: owner)
+        defer { application.clearFiles(attachments: [attachment]) }
+        let status = try await application.createStatus(user: owner, note: "Restricted @\(recipient.userName)",
+                                                        attachmentIds: [try #require(attachment.stringId())], visibility: .followers)
+        let service = application.services.statusesService
+        let loaded = try #require(try await service.get(id: status.requireID(), on: application.db))
+        let context = application.getQueueContext(queueName: .apStatus)
+
+        // Act.
+        let note = try await service.note(basedOn: loaded, replyToStatus: nil, on: context.executionContext)
+
+        // Assert.
+        #expect(note.to?.actorIds() == [owner.activityPubProfile + "/followers"])
+        #expect(note.cc?.actorIds() == [recipient.activityPubProfile])
+    }
+
+    @Test
+    func `Followers-only creation schedules delivery to an explicitly mentioned remote non-follower`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "federatedmentiondelivery")
+        let recipient = try await application.createDirectMessageUser(isLocal: false)
+        let attachment = try await application.createAttachment(user: owner)
+        defer { application.clearFiles(attachments: [attachment]) }
+        let status = try await application.createStatus(user: owner, note: "Restricted @\(recipient.userName)",
+                                                        attachmentIds: [try #require(attachment.stringId())], visibility: .followers)
+        let context = application.getQueueContext(queueName: .statusSender)
+
+        // Act.
+        try await StatusCreaterJob().dequeue(context, status.requireID())
+
+        // Assert.
+        let event = try #require(try await StatusActivityPubEvent.query(on: application.db)
+            .filter(\.$status.$id == status.requireID()).filter(\.$type == .create)
+            .with(\.$statusActivityPubEventItems).first())
+        let inbox = try #require(recipient.sharedInbox ?? recipient.userInbox)
+        #expect(event.statusActivityPubEventItems.map(\.url) == [inbox])
     }
 }

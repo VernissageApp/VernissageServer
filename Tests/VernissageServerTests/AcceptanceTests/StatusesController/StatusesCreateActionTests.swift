@@ -696,5 +696,44 @@ extension ControllersTests {
             let unused = try #require(try await Attachment.find(attachment.id, on: application.db))
             #expect(unused.$status.id == nil)
         }
+
+        @Test
+        func `Unrelated user cannot reply to a followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityreplyowner")
+            let reader = try await application.createUser(userName: "visibilityreplyreader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let reply = StatusRequestDto(note: "Reply", visibility: .public, sensitive: false, contentWarning: nil,
+                                         commentsDisabled: false, categoryId: nil, replyToStatusId: status.stringId(), attachmentIds: [])
+
+            // Act.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/statuses", method: .POST, data: reply)
+
+            // Assert.
+            #expect(response.status == .forbidden)
+            let replies = try await Status.query(on: application.db).filter(\.$replyToStatus.$id == status.requireID()).count()
+            #expect(replies == 0)
+        }
+
+        @Test
+        func `Creating a followers-only status stores resolved mention recipient identifiers`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "creatementionowner")
+            let reader = try await application.createUser(userName: "creatementionreader")
+            let attachment = try await application.createAttachment(user: owner)
+            defer { application.clearFiles(attachments: [attachment]) }
+            let attachmentId = try #require(attachment.stringId())
+
+            // Act.
+            let status = try await application.createStatus(user: owner, note: "Restricted @\(reader.userName) @\(reader.userName)",
+                                                            attachmentIds: [attachmentId], visibility: .followers)
+
+            // Assert.
+            let recipients = try await StatusRecipient.query(on: application.db)
+                .filter(\.$status.$id == status.requireID()).all()
+            #expect(recipients.map { $0.$user.id } == [reader.id])
+            #expect(recipients.first?.recipientType == .cc)
+        }
     }
 }

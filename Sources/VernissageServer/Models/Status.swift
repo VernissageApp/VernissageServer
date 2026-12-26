@@ -115,6 +115,10 @@ final class Status: Model, @unchecked Sendable {
     
     @Timestamp(key: "updatedByUserAt", on: .none)
     var updatedByUserAt: Date?
+
+    /// Latest explicit edit version received from an ActivityPub actor.
+    @Timestamp(key: "activityPubUpdatedAt", on: .none)
+    var activityPubUpdatedAt: Date?
     
     @Timestamp(key: "createdAt", on: .create)
     var createdAt: Date?
@@ -123,6 +127,15 @@ final class Status: Model, @unchecked Sendable {
     var updatedAt: Date?
 
     init() { }
+
+    /// Undated updates are processed in delivery order. Explicit versions must advance the stored remote version.
+    func canApplyActivityPubUpdate(updatedAt: Date?) -> Bool {
+        guard let updatedAt, let activityPubUpdatedAt = self.activityPubUpdatedAt else {
+            return true
+        }
+
+        return updatedAt > activityPubUpdatedAt
+    }
 
     convenience init(id: Int64,
                      isLocal: Bool = true,
@@ -229,5 +242,31 @@ extension [Status] {
         self.sorted { left, right in
             (left.id ?? 0) < (right.id ?? 0)
         }
+    }
+}
+
+extension Status {
+    /// A boost can address a public original or repeat the author's own followers-only post.
+    func canReblog(by userId: Int64, visibility: StatusVisibility) -> Bool {
+        guard self.$directConversation.id == nil, self.$reblog.id == nil,
+              visibility.announceVisibility != nil else {
+            return false
+        }
+
+        return self.visibility.isPublic || (self.visibility == .followers && self.$user.id == userId && visibility == .followers)
+    }
+
+    /// Previously federated boosts of a restricted original may be retracted only with a restricted audience.
+    func reblogRetractionVisibility(by userId: Int64, visibility: StatusVisibility) -> StatusVisibility? {
+        if self.canReblog(by: userId, visibility: visibility) {
+            return visibility
+        }
+
+        if self.visibility == .followers, self.$directConversation.id == nil, self.$reblog.id == nil,
+           visibility.announceVisibility != nil {
+            return .followers
+        }
+
+        return nil
     }
 }

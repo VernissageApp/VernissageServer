@@ -6,6 +6,7 @@
 
 import Vapor
 import Fluent
+import FluentSQL
 import ActivityPubKit
 import Queues
 
@@ -27,6 +28,7 @@ extension Application.Services {
 @_documentation(visibility: private)
 protocol NotificationsServiceType: Sendable {
     /// Creates a new notification of a specific type for a user, optionally linked to statuses, and triggers web push notifications if enabled.
+    /// Reblog notifications must use createReblog so their exact audience is checked.
     ///
     /// - Parameters:
     ///   - type: The type of notification to create.
@@ -38,6 +40,14 @@ protocol NotificationsServiceType: Sendable {
     /// - Throws: An error if notification creation or delivery fails.
     func create(type: NotificationType, to user: User, by byUserId: Int64, statusId: Int64?, mainStatusId: Int64?, on context: ExecutionContext) async throws
     
+    /// Notifies the original author of a reblog only when they may see that exact reblog.
+    /// - Parameters:
+    ///   - reblog: The newly persisted reblog.
+    ///   - original: The original status with its author loaded.
+    ///   - context: The execution context for permissions, storage and delivery.
+    /// - Throws: Database or notification delivery errors.
+    func createReblog(reblog: Status, original: Status, on context: ExecutionContext) async throws
+
     /// Saves a notification using the supplied database transaction, without dispatching push jobs.
     /// Applies local-user, mute, block and deduplication checks. Nil means no notification was created.
     func createStored(type: NotificationType, to user: User, by byUserId: Int64, statusId: Int64?, mainStatusId: Int64?, on context: ExecutionContext) async throws -> Notification?
@@ -56,6 +66,14 @@ protocol NotificationsServiceType: Sendable {
     /// - Throws: An error if deletion fails.
     func delete(type: NotificationType, to userId: Int64, by byUserId: Int64, statusId: Int64, on database: Database) async throws
     
+    /// Removes notifications for the reblog being withdrawn and advances affected notification markers.
+    /// - Parameters:
+    ///   - reblog: The reblog about to be removed.
+    ///   - original: The original status.
+    ///   - database: The database transaction used for removal.
+    /// - Throws: Database errors.
+    func deleteReblog(reblog: Status, original: Status, on database: Database) async throws
+
     /// Retrieves a paginated list of notifications for a user, supporting various filters and sorting.
     ///
     /// - Parameters:
@@ -91,6 +109,21 @@ final class NotificationsService: NotificationsServiceType {
         try await sendWebPushes(for: [notification], on: context)
     }
 
+    func createReblog(reblog: Status, original: Status, on context: ExecutionContext) async throws {
+        guard original.user.isLocal, reblog.$reblog.id == original.id,
+              try await context.services.statusesService.can(view: reblog, userId: original.$user.id, on: context) else {
+            return
+        }
+
+        guard let notification = try await self.createStored(type: .reblog, to: original.user, by: reblog.$user.id,
+                                                             statusId: original.requireID(), mainStatusId: nil,
+                                                             reblogStatusId: reblog.requireID(), on: context) else {
+            return
+        }
+
+        try await self.sendWebPushes(for: [notification], on: context)
+    }
+
     public func sendWebPushes(for notifications: [Notification], on context: ExecutionContext) async throws {
         guard context.settings.cached?.isWebPushEnabled == true else {
             return
@@ -120,6 +153,22 @@ final class NotificationsService: NotificationsServiceType {
                              statusId: Int64?,
                              mainStatusId: Int64?,
                              on context: ExecutionContext) async throws -> Notification? {
+        return try await self.createStored(type: type, to: user, by: byUserId, statusId: statusId,
+                                           mainStatusId: mainStatusId, reblogStatusId: nil, on: context)
+    }
+
+    private func createStored(type: NotificationType,
+                              to user: User,
+                              by byUserId: Int64,
+                              statusId: Int64?,
+                              mainStatusId: Int64?,
+                              reblogStatusId: Int64?,
+                              on context: ExecutionContext) async throws -> Notification? {
+        // Reblog notifications must be tied to the exact authorized wrapper.
+        guard type != .reblog || reblogStatusId != nil else {
+            return nil
+        }
+
         // We have to add new notifications only for local users (remote users cannot sign in here).
         guard user.isLocal else {
             return nil
@@ -162,16 +211,19 @@ final class NotificationsService: NotificationsServiceType {
         // Best-effort deduplication: skip creating the same notification within the last minute.
         // This reduces bursts caused by repeated ActivityPub deliveries or pagination reprocessing
         // of the same status. For admin notifications, this also intentionally limits alert spam.
-        let duplicatedRows = try await Notification.query(on: context.db)
+        let duplicateQuery = try Notification.query(on: context.db)
             .filter(\.$notificationType == type)
             .filter(\.$user.$id == user.requireID())
             .filter(\.$byUser.$id == byUserId)
             .filter(\.$status.$id == statusId)
             .filter(\.$mainStatus.$id == mainStatusId)
             .filter(\.$createdAt >= Date.minuteAgo)
-            .count()
-        
-        guard duplicatedRows == 0 else {
+
+        if type == .reblog {
+            duplicateQuery.filter(.sql(embed: Self.visibilityFilter(userId: try user.requireID())))
+        }
+
+        guard try await duplicateQuery.count() == 0 else {
             return nil
         }
         
@@ -182,7 +234,8 @@ final class NotificationsService: NotificationsServiceType {
                                             to: user.requireID(),
                                             by: byUserId,
                                             statusId: statusId,
-                                            mainStatusId: mainStatusId)
+                                            mainStatusId: mainStatusId,
+                                            reblogStatusId: reblogStatusId)
 
         try await notification.save(on: context.db)
         return notification
@@ -198,6 +251,28 @@ final class NotificationsService: NotificationsServiceType {
             return
         }
         
+        try await self.delete(notification: notification, userId: userId, on: database)
+    }
+
+    func deleteReblog(reblog: Status, original: Status, on database: Database) async throws {
+        let reblogId = try reblog.requireID()
+        let notifications = try await Notification.query(on: database)
+            .filter(\.$notificationType == .reblog)
+            .filter(\.$user.$id == original.$user.id)
+            .filter(\.$byUser.$id == reblog.$user.id)
+            .filter(\.$status.$id == original.requireID())
+            .group(.or) { group in
+                group.filter(\.$reblogStatus.$id == reblogId)
+                group.filter(\.$reblogStatus.$id == nil)
+            }
+            .all()
+
+        for notification in notifications {
+            try await self.delete(notification: notification, userId: original.$user.id, on: database)
+        }
+    }
+
+    private func delete(notification: Notification, userId: Int64, on database: Database) async throws {
         // Id the notification exists in the NotificationMarkers table for the user, we need to change the marker for that user.
         if let notificationMarker = try await NotificationMarker.query(on: database)
             .filter(\.$user.$id == userId)
@@ -208,6 +283,7 @@ final class NotificationsService: NotificationsServiceType {
             if let previousNotification = try await Notification.query(on: database)
                 .filter(\.$user.$id == userId)
                 .filter(\.$id < notification.requireID())
+                .filter(.sql(embed: Self.visibilityFilter(userId: userId)))
                 .sort(\.$id, .descending)
                 .first(), let previousNotificationId = previousNotification.id {
                 
@@ -227,6 +303,7 @@ final class NotificationsService: NotificationsServiceType {
 
         var query = Notification.query(on: database)
             .filter(\.$user.$id == userId)
+            .filter(.sql(embed: Self.visibilityFilter(userId: userId)))
             .join(User.self, on: \User.$id == \Notification.$byUser.$id)
             .filter(User.self, \.$deletedAt == nil)
             .with(\.$byUser) { byUser in
@@ -317,7 +394,8 @@ final class NotificationsService: NotificationsServiceType {
                                          toUserId: user.requireID(),
                                          pushSubscriptionId: pushSubscription.requireID(),
                                          notificationType: notification.notificationType,
-                                         conversationId: conversationId))
+                                         conversationId: conversationId,
+                                         notificationId: notification.id))
         }
         
         return webPushes
@@ -334,8 +412,43 @@ final class NotificationsService: NotificationsServiceType {
         let count = try await Notification.query(on: database)
             .filter(\.$user.$id == userId)
             .filter(\.$id > marker.$notification.id)
+            .filter(.sql(embed: Self.visibilityFilter(userId: userId)))
             .count()
         
         return (count: count, marker: marker)
     }
+
+    /// Applies current reblog audience permissions before notification pagination, counting or delivery.
+    /// Notifications with an exact boost identifier must match both the original and the boosting actor.
+    /// Legacy notifications identify a reblog by author and original only. The timestamp and uniqueness checks
+    /// prevent an old notification from acquiring visibility through an unrelated or later boost.
+    static func visibilityFilter(userId: Int64) -> SQLQueryString {
+        let visibility = StatusesService.visibilityFilter(userId: userId, table: "reblog")
+        let notification = Notification.schema
+
+        return """
+            (\(ident: notification).\(ident: "notificationType") <> \(bind: NotificationType.reblog.rawValue)
+             OR EXISTS (
+                 SELECT 1 FROM \(ident: Status.schema) AS reblog
+                 WHERE reblog.\(ident: "id") = \(ident: notification).\(ident: "reblogStatusId")
+                   AND reblog.\(ident: "reblogId") = \(ident: notification).\(ident: "statusId")
+                   AND reblog.\(ident: "userId") = \(ident: notification).\(ident: "byUserId")
+                   AND \(visibility)
+             )
+             OR (\(ident: notification).\(ident: "reblogStatusId") IS NULL AND EXISTS (
+                 SELECT 1 FROM \(ident: Status.schema) AS reblog
+                 WHERE reblog.\(ident: "reblogId") = \(ident: notification).\(ident: "statusId")
+                   AND reblog.\(ident: "userId") = \(ident: notification).\(ident: "byUserId")
+                   AND reblog.\(ident: "createdAt") <= \(ident: notification).\(ident: "createdAt")
+                   AND \(visibility)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM \(ident: Status.schema) AS other
+                       WHERE other.\(ident: "reblogId") = reblog.\(ident: "reblogId")
+                         AND other.\(ident: "userId") = reblog.\(ident: "userId")
+                         AND other.\(ident: "id") <> reblog.\(ident: "id")
+                   )
+             )))
+            """
+    }
+
 }

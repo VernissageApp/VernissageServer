@@ -60,8 +60,8 @@ protocol ActivityPubDownloadUserServiceType: Sendable {
     /// Returns a remote user by ActivityPub profile URL, using the local freshness cache when possible.
     ///
     /// The method first checks the local database by ActivityPub profile URL. Local users are always returned as-is.
-    /// Remote users are returned from the database when their stored copy is fresh enough; stale or missing remote users
-    /// are refreshed from the remote server and saved locally.
+    /// Fresh remote users with initialized followers collection metadata are returned from the database.
+    /// Missing, stale or legacy remote profiles are refreshed from the remote server and saved locally.
     ///
     /// - Parameters:
     ///   - activityPubProfile: The ActivityPub profile URL of the user to download or refresh.
@@ -164,7 +164,8 @@ final class ActivityPubDownloadUserService: ActivityPubDownloadUserServiceType {
         let usersService = context.services.usersService
 
         let userFromDatabase = try await usersService.get(activityPubProfile: activityPubProfile, on: context.db)
-        if let userFromDatabase, userFromDatabase.isLocal == true || max((userFromDatabase.updatedAt ?? Date.distantPast), (userFromDatabase.createdAt ?? Date.distantPast)) > Date.yesterday {
+        if let userFromDatabase, userFromDatabase.isLocal == true || (userFromDatabase.userFollowers != nil
+            && max((userFromDatabase.updatedAt ?? Date.distantPast), (userFromDatabase.createdAt ?? Date.distantPast)) > Date.yesterday) {
             return userFromDatabase
         }
 

@@ -10,7 +10,13 @@ import Vapor
 /// Supplies a fixture image for a single remote URL; delegates resizing, storage and cleanup to the real services.
 struct FixtureTemporaryFileService: TemporaryFileServiceType {
     let base: any TemporaryFileServiceType
+    let beforeImageDownload: (@Sendable () async throws -> Void)?
     static let imageUrl = "https://remote.example/private-photo.png"
+
+    init(base: any TemporaryFileServiceType, beforeImageDownload: (@Sendable () async throws -> Void)? = nil) {
+        self.base = base
+        self.beforeImageDownload = beforeImageDownload
+    }
 
     func temporaryPath(based fileName: String, on context: ExecutionContext) throws -> URL {
         try base.temporaryPath(based: fileName, on: context)
@@ -34,6 +40,7 @@ struct FixtureTemporaryFileService: TemporaryFileServiceType {
 
     func save(url: String, toFolder: String?, on context: ExecutionContext) async throws -> URL {
         if url == Self.imageUrl {
+            try await beforeImageDownload?()
             let image = try Data(contentsOf: URL(fileURLWithPath: context.application.directory.workingDirectory + "Tests/VernissageServerTests/Assets/001.png"))
 
             return try await base.save(fileName: "private-photo.png", byteBuffer: ByteBuffer(data: image), on: context)
