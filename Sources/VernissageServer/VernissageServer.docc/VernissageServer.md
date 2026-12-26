@@ -271,7 +271,8 @@ The list below contains definitions of the objects used for communication with V
 - ``StatusActivityPubEventTypeDto``
 - ``StatusContextDto``
 - ``StatusDeleteJobDto``
-- ``DirectMessageDeleteJobDto``
+- ``StatusDeleteAudienceDto``
+- ``StatusRecipients``
 - ``StatusDto``
 - ``StatusUnfavouriteJobDto``
 - ``StatusRequestDto``
@@ -349,6 +350,7 @@ The list below contains definitions of the objects used for communication with V
 - ``PurgeStatusesService``
 - ``QuickCaptchaService``
 - ``RelationshipsService``
+- ``RemoteResourceDownloadService``
 - ``RolesService``
 - ``RssService``
 - ``SearchService``
@@ -360,6 +362,7 @@ The list below contains definitions of the objects used for communication with V
 - ``TimelineService``
 - ``TokensService``
 - ``TrendingService``
+- ``TrustedDevicesService``
 - ``TwoFactorTokensService``
 - ``UserAliasesService``
 - ``UserBlockedDomainsService``
@@ -420,6 +423,7 @@ The list below contains definitions of the objects used for communication with V
 - ``QuickCaptchaError``
 - ``RefreshTokenError``
 - ``RegisterError``
+- ``RemoteResourceDownloadError``
 - ``ReportError``
 - ``RoleError``
 - ``RssError``
@@ -570,6 +574,7 @@ The list below contains definitions of the objects used for communication with V
 - ``NotificationMarker``
 - ``NotificationType``
 - ``OAuthClientRequest``
+- ``OriginalImageFile``
 - ``MaxAge``
 - ``PushSubscription``
 - ``QuickCaptcha``
@@ -587,6 +592,7 @@ The list below contains definitions of the objects used for communication with V
 - ``StatusActivityPubEventItem``
 - ``StatusActivityPubEventResult``
 - ``StatusActivityPubEventType``
+- ``StatusActorRecipient``
 - ``StatusBookmark``
 - ``StatusEmoji``
 - ``StatusEmojiHistory``
@@ -606,6 +612,8 @@ The list below contains definitions of the objects used for communication with V
 - ``TrendingPeriod``
 - ``TrendingStatus``
 - ``TrendingUser``
+- ``TrustedDevice``
+- ``TrustedDeviceToken``
 - ``TwoFactorToken``
 - ``User``
 - ``UserAlias``

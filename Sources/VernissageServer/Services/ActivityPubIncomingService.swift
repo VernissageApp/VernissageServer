@@ -276,7 +276,13 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 }
 
                 // Determine whether the incoming status is public, quiet public, followers-only, or mentioned.
-                let statusVisibility = self.resolveStatusVisibility(noteDto: noteDto, activity: activity)
+                var statusVisibility = self.resolveStatusVisibility(noteDto: noteDto, activity: activity)
+                var audienceAuthor: User?
+                if statusVisibility.isPublic == false {
+                    audienceAuthor = try await activityPubDownloadUserService.downloadIfNeeded(activityPubProfile: activityPubProfile, on: context)
+                    statusVisibility = self.resolveStatusVisibility(noteDto: noteDto, activity: activity,
+                                                                    followersCollection: audienceAuthor?.followersCollection)
+                }
 
                 // Create cannot resurrect a deleted private object or change a stored private message into a public post.
                 if statusVisibility != .mentioned {
@@ -295,9 +301,6 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
 
                 // Detect the local user targeted by this inbox endpoint when the activity came via /actors/:name/inbox.
                 let userInboxRecipientId = try await self.userInboxRecipientId(for: activityPubRequest.httpPath, on: context)
-
-                // Collect all local users explicitly addressed in to/cc so we can validate and route mentioned/direct statuses.
-                let localRecipientUserIds = try await self.localRecipientUserIds(noteDto: noteDto, activity: activity, on: context)
 
                 // Private messages use per-message addressing and conversation inboxes, including text-only notes.
                 // Signature validation has already run in the shared/user inbox job.
@@ -321,6 +324,12 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                     continue
                 }
 
+                // Resolve known recipients together, using only local recipients for inbox routing.
+                let recipientAddresses = self.recipientActorIds(noteDto: noteDto, activity: activity,
+                                                                 followersCollection: audienceAuthor?.followersCollection)
+                let knownRecipients = try await self.knownRecipients(actorIds: recipientAddresses, on: context)
+                let localRecipientUserIds = knownRecipients.filter(\.isLocal).compactMap(\.id)
+
                 // Validations for regular status (with images).
                 if noteDto.isComment() == false {
 
@@ -333,8 +342,13 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                     // Prevent creating new statuses when author is not followed by anyone in the instance.
                     let isRemoteUserFollowedByAnyone = try await self.isRemoteUserFollowedByAnyone(activityPubProfile: activityPubProfile, on: context)
                     if isRemoteUserFollowedByAnyone == false {
-                        if statusVisibility == .mentioned, localRecipientUserIds.isEmpty == false {
-                            context.logger.info("Processing mentioned status from unfollowed actor because local recipients exist (activity: \(activity.id)).")
+                        if statusVisibility == .followers, localRecipientUserIds.isEmpty == false {
+                            context.logger.info(
+                                """
+                                Processing followers-only status from unfollowed actor because explicit local recipients exist\
+                                 (activity: \(activity.id)).
+                                """
+                            )
                         } else {
                             context.logger.warning("Author of the status is not followed by anyone on the instance (activity: \(activity.id)).")
                             continue
@@ -372,13 +386,20 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 }
 
                 // Download user data (who created status) to local database.
-                guard let user = try await activityPubDownloadUserService.downloadIfNeeded(activityPubProfile: activityPubProfile, on: context) else {
+                let resolvedAuthor: User? = if let audienceAuthor { audienceAuthor } else {
+                    try await activityPubDownloadUserService.downloadIfNeeded(activityPubProfile: activityPubProfile, on: context)
+                }
+                guard let user = resolvedAuthor else {
                     context.logger.warning("User '\(activity.actor.actorIds().first ?? "")' cannot found in the local database (activity: \(activity.id)).")
                     continue
                 }
 
                 // For comment status we need to verify also user blocks.
                 if noteDto.isComment() == true, let parentStatusFromDatabase {
+                    guard try await statusesService.can(view: parentStatusFromDatabase, userId: user.requireID(), on: context) else {
+                        continue
+                    }
+
                     // We have to check if the author of parent status doesn't block the user.
                     let isUserBlockedByCommentAuthor = try await userBlockedUsersService.exists(userId: parentStatusFromDatabase.$user.id,
                                                                                                 blockedUserId: user.requireID(),
@@ -404,10 +425,18 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 }
 
                 do {
+                    // Keep unresolved actor identifiers so recipient access does not depend on profile availability.
+                    let recipients: StatusRecipients = if statusVisibility == .followers {
+                        try self.recipientIds(actorIds: recipientAddresses, knownRecipients: knownRecipients)
+                    } else {
+                        ([], [])
+                    }
+
                     // Create status into database.
                     let statusFromDatabase = try await statusesService.create(basedOn: noteDto,
                                                                               userId: user.requireID(),
                                                                               visibility: statusVisibility,
+                                                                              recipients: recipients,
                                                                               on: context)
 
                     // Recalculate numer of user statuses.
@@ -451,19 +480,14 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                     continue
                 }
 
-                guard let orginalStatus = try await statusesService.get(activityPubId: noteDto.id, on: context.db) else {
+                guard let statusFromDatabase = try await statusesService.get(activityPubId: noteDto.id, on: context.db) else {
                     context.logger.warning("Cannot update status because status doesn't exist in local database (activity: \(noteDto.id)).")
                     continue
                 }
 
                 // Private edits preserve the original audience and synchronize only affected inbox previews.
-                if orginalStatus.$directConversation.id != nil {
+                if statusFromDatabase.$directConversation.id != nil {
                     try await activityPubDirectMessagesService.update(note: noteDto, activity: activity, on: context)
-                    continue
-                }
-
-                guard let statusFromDatabase = try await statusesService.get(id: orginalStatus.requireID(), on: context.db) else {
-                    context.logger.warning("Cannot update status because status doesn't exist in local database (id: \(orginalStatus.stringId() ?? "")).")
                     continue
                 }
 
@@ -474,8 +498,40 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                     continue
                 }
 
-                // Update status into database.
-                _ = try await statusesService.update(status: statusFromDatabase, basedOn: noteDto, on: context)
+                // Reject stale edits before refreshing actor profiles or resolving the audience.
+                guard statusFromDatabase.canApplyActivityPubUpdate(updatedAt: noteDto.updatedDate) else {
+                    continue
+                }
+
+                // Status updates preserve the stored visibility. Never save new content addressed to a narrower audience.
+                let hasAddressing = noteDto.to != nil || noteDto.cc != nil || activity.to != nil || activity.cc != nil
+                var followersCollection = statusFromDatabase.user.followersCollection
+                if hasAddressing {
+                    var visibility = self.resolveStatusVisibility(noteDto: noteDto, activity: activity,
+                                                                  followersCollection: followersCollection)
+                    if visibility.isPublic == false, statusFromDatabase.user.isLocal == false, statusFromDatabase.user.userFollowers == nil {
+                        let author = try await context.services.activityPubDownloadUserService
+                            .downloadIfNeeded(activityPubProfile: statusOwnerActivityPubProfile, on: context)
+                        followersCollection = author?.followersCollection
+                        visibility = self.resolveStatusVisibility(noteDto: noteDto, activity: activity, followersCollection: followersCollection)
+                    }
+                    let storedVisibility = statusFromDatabase.visibility
+                    if (storedVisibility.isPublic && visibility.isPublic == false)
+                        || (storedVisibility == .followers && visibility == .mentioned) {
+                        context.logger.warning("Ignoring status update with a narrower audience (activity: \(activity.id)).")
+                        continue
+                    }
+                }
+
+                let recipients: StatusRecipients? = if hasAddressing && statusFromDatabase.visibility == .followers {
+                    try await self.recipientIds(noteDto: noteDto, activity: activity, followersCollection: followersCollection, on: context)
+                } else {
+                    nil
+                }
+
+                // Update content and explicit recipient access in the same transaction.
+                _ = try await statusesService.update(status: statusFromDatabase, basedOn: noteDto,
+                                                      recipients: recipients, on: context)
             case .person, .service:
                 guard let personDto = object.object as? PersonDto else {
                     context.logger.warning("Cannot cast profile object to PersonDto (activity: \(activity.id).")
@@ -730,6 +786,10 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 continue
             }
 
+            guard try await statusesService.can(view: requestedStatus, userId: remoteUserId, on: context) else {
+                continue
+            }
+
             let statusId = try status.requireID()
             let targetUserId = status.$user.id
 
@@ -836,6 +896,14 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
         let instanceBlockedDomainsService = context.services.instanceBlockedDomainsService
 
         let activity = activityPubRequest.activity
+        let to = activity.to?.actorIds() ?? []
+        let cc = activity.cc?.actorIds() ?? []
+
+        // A missing audience cannot establish public visibility, even for an Announce delivered to a personal inbox.
+        guard to.isEmpty == false || cc.isEmpty == false else {
+            return
+        }
+
         let objects = activity.object.objects()
         let applicationSettings = context.application.settings.cached
         let baseAddress = applicationSettings?.baseAddress ?? ""
@@ -845,16 +913,20 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
             return
         }
 
-        let isRemoteUserFollowedByAnyone = try await self.isRemoteUserFollowedByAnyone(activityPubProfile: actorActivityPubId, on: context)
-        let isLocalObjectOnTheList = self.isLocalObjectOnTheList(objects: objects, baseAddress: baseAddress)
-
-        if isRemoteUserFollowedByAnyone == false && isLocalObjectOnTheList == false {
-            context.logger.warning("Author of the boost is not followed by anyone on the instance and the boosted status is not local status (activity: \(activity.id)).")
+        guard let remoteUser = try await usersService.get(activityPubProfile: actorActivityPubId, on: context.db) else {
+            context.logger.warning("User '\(activity.actor.actorIds().first ?? "")' cannot found in the local database (activity: \(activity.id)).")
             return
         }
 
-        guard let remoteUser = try await usersService.get(activityPubProfile: actorActivityPubId, on: context.db) else {
-            context.logger.warning("User '\(activity.actor.actorIds().first ?? "")' cannot found in the local database (activity: \(activity.id)).")
+        var followersCollection = remoteUser.followersCollection
+        var visibility = StatusVisibility.fromActivityPub(to: to, cc: cc, followersCollection: followersCollection)
+        if visibility.isPublic == false, remoteUser.userFollowers == nil, remoteUser.isLocal == false {
+            let author = try await context.services.activityPubDownloadUserService.downloadIfNeeded(activityPubProfile: actorActivityPubId,
+                                                                                                    on: context)
+            followersCollection = author?.followersCollection
+            visibility = StatusVisibility.fromActivityPub(to: to, cc: cc, followersCollection: followersCollection)
+        }
+        guard visibility != .mentioned else {
             return
         }
 
@@ -863,6 +935,20 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
             return
         }
 
+        let recipientAddresses = visibility == .followers
+            ? self.recipientActorIds(to: to, cc: cc, actorId: actorActivityPubId, followersCollection: followersCollection)
+            : []
+        let knownRecipients = try await self.knownRecipients(actorIds: recipientAddresses, on: context)
+        let remoteUserId = try remoteUser.requireID()
+        let isRemoteUserFollowedByAnyone = try await self.isRemoteUserFollowedByAnyone(userId: remoteUserId, on: context)
+        let isLocalObjectOnTheList = self.isLocalObjectOnTheList(objects: objects, baseAddress: baseAddress)
+
+        if isRemoteUserFollowedByAnyone == false && isLocalObjectOnTheList == false && knownRecipients.contains(where: \.isLocal) == false {
+            context.logger.warning("Boost has no local audience or local original status (activity: \(activity.id)).")
+            return
+        }
+
+        let recipients = try self.recipientIds(actorIds: recipientAddresses, knownRecipients: knownRecipients)
         for object in objects {
             // Check if announced object is from instance blocked domain.
             if try await instanceBlockedDomainsService.isDomainBlockedByInstance(activityPubId: object.id, on: context) {
@@ -875,21 +961,50 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 continue
             }
 
-            // Create (or get from local database) main status in local database.
-            let downloadedStatus = try await self.downloadStatusSuppressingErrors(activityPubId: object.id, on: context)
+            // Mastodon can embed a followers-only original when its own author boosts it.
+            // Import only the signed actor's own same-origin photo, with its independent original audience.
+            let downloadedStatus: Status?
+            if visibility == .followers, remoteUser.isLocal == false, isRemoteUserFollowedByAnyone,
+               let note = self.embeddedSelfReblogNote(from: object, actorId: actorActivityPubId, followersCollection: followersCollection) {
+                if let existing = try await statusesService.get(activityPubId: note.id, on: context.db) {
+                    downloadedStatus = existing
+                } else {
+                    // A previously deleted direct message must never be recreated as an ordinary photo.
+                    guard try await DeletedDirectMessage.query(on: context.db)
+                        .filter(\.$activityPubId == note.id).first() == nil else {
+                        continue
+                    }
+                    let noteAddresses = self.recipientActorIds(to: note.to?.actorIds() ?? [], cc: note.cc?.actorIds() ?? [],
+                                                               actorId: actorActivityPubId, followersCollection: followersCollection)
+                    let noteRecipients = try await self.knownRecipients(actorIds: noteAddresses, on: context)
+                    let originalRecipients = try self.recipientIds(actorIds: noteAddresses, knownRecipients: noteRecipients)
+                    downloadedStatus = try await statusesService.create(basedOn: note, userId: remoteUserId, visibility: .followers,
+                                                                        recipients: originalRecipients, on: context)
+                    try await statusesService.updateStatusCount(for: remoteUserId, on: context.db)
+                }
+            } else {
+                downloadedStatus = try await self.downloadStatusSuppressingErrors(activityPubId: object.id, on: context)
+            }
             guard let downloadedStatus else {
                 context.logger.warning("Boosted status '\(object.id)' has not been added to the system (activity: \(activity.id)).")
                 continue
             }
 
-            // Get full status from database.
-            guard let mainStatusFromDatabase = try await statusesService.getOrginalStatus(id: downloadedStatus.requireID(), on: context.db) else {
+            // A reblog is an alias for its original only when the announcing actor may view that reblog.
+            if downloadedStatus.$reblog.id != nil,
+               try await statusesService.can(view: downloadedStatus, userId: remoteUserId, on: context) == false {
+                continue
+            }
+
+            // Get the full original status without loading the already resolved reblog again.
+            let originalId = try downloadedStatus.$reblog.id ?? downloadedStatus.requireID()
+            guard let mainStatusFromDatabase = try await statusesService.get(id: originalId, on: context.db) else {
                 context.logger.warning("Boosted status '\(object.id)' has not been downloaded successfully (activity: \(activity.id)).")
                 continue
             }
 
-            // A received private message must never be exposed by a public Announce.
-            guard mainStatusFromDatabase.$directConversation.id == nil, mainStatusFromDatabase.visibility != .mentioned else {
+            // A restricted original can only be boosted by its author and with the same restricted visibility.
+            guard mainStatusFromDatabase.canReblog(by: remoteUserId, visibility: visibility) else {
                 continue
             }
 
@@ -899,7 +1014,6 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 continue
             }
 
-            let remoteUserId = try remoteUser.requireID()
             let mainStatusId = try mainStatusFromDatabase.requireID()
 
             let existingReblog = try await Status.query(on: context.db)
@@ -922,22 +1036,21 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                                       userName: remoteUser.userName,
                                       application: nil,
                                       categoryId: nil,
-                                      visibility: .public,
+                                      visibility: visibility,
                                       reblogId: mainStatusId,
                                       publishedAt: Date())
 
-            try await reblogStatus.create(on: context.db)
-            try await statusesService.updateReblogsCount(for: mainStatusFromDatabase.requireID(), on: context.db)
+            try await context.db.transaction { database in
+                try await reblogStatus.create(on: database)
+                try await statusesService.createRecipients(status: reblogStatus, recipients: recipients,
+                                                            on: context.with(transaction: database))
+                try await statusesService.updateReblogsCount(for: mainStatusId, on: database)
+            }
 
             // Add new notification (when remote user reblog local status).
             if mainStatusFromDatabase.isLocal {
                 let notificationsService = context.application.services.notificationsService
-                try await notificationsService.create(type: .reblog,
-                                                      to: mainStatusFromDatabase.user,
-                                                      by: remoteUserId,
-                                                      statusId: mainStatusId,
-                                                      mainStatusId: nil,
-                                                      on: context)
+                try await notificationsService.createReblog(reblog: reblogStatus, original: mainStatusFromDatabase, on: context)
             }
 
             // Add new reblog status to user's timelines.
@@ -950,6 +1063,22 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
                 try await statusesService.createOnLocalTimelineForHashtagsFollowers(status: mainStatusFromDatabase, on: context)
             }
         }
+    }
+
+    /// Only a signed actor's own same-origin followers-only photo can be imported from an embedded Announce.
+    /// The Note must declare its own audience independently of the surrounding activity.
+    private func embeddedSelfReblogNote(from object: ObjectDto, actorId: String, followersCollection: String?) -> NoteDto? {
+        guard let note = object.object as? NoteDto,
+              note.id == object.id, note.attributedTo == actorId,
+              note.id.hasSameOrigin(as: actorId), note.type == "Note", note.inReplyTo == nil,
+              let attachments = note.attachment, attachments.hasSupportedImages() else {
+            return nil
+        }
+
+        let visibility = StatusVisibility.fromActivityPub(to: note.to?.actorIds() ?? [],
+                                                          cc: note.cc?.actorIds() ?? [],
+                                                          followersCollection: followersCollection)
+        return visibility == .followers ? note : nil
     }
 
     private func isOwnerSuppressed(of object: ObjectDto, on context: ExecutionContext) async throws -> Bool {
@@ -1106,29 +1235,30 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
             return
         }
 
-        guard let requestedStatus = try await statusesService.get(activityPubId: activityPubObject.id, on: context.db),
-              let orginalStatus = try await statusesService.getOrginalStatus(id: requestedStatus.requireID(), on: context.db) else {
-            context.logger.warning("Cannot find orginal status '\(activityPubObject.id)' in local database.")
+        guard let requestedStatus = try await statusesService.get(activityPubId: activityPubObject.id, on: context.db) else {
+            context.logger.warning("Cannot find original status '\(activityPubObject.id)' in local database.")
             return
         }
 
-        let orginalStatusId = try orginalStatus.requireID()
         let userId = try user.requireID()
-
-        guard let status = try await Status.query(on: context.db)
-            .filter(\.$reblog.$id == orginalStatusId)
-            .filter(\.$user.$id == userId)
-            .first() else {
-            context.logger.warning("Cannot find rebloging status '\(orginalStatusId)' for user '\(userId)' in local database.")
+        let status: Status?
+        do {
+            status = try await statusesService.getReblogStatus(id: requestedStatus.requireID(), userId: userId, on: context)
+        } catch EntityForbiddenError.statusForbidden {
             return
         }
 
-        let statusId = try status.requireID()
-        context.logger.info("Deleting status '\(statusId)' (reblog) from local database.")
-        try await statusesService.delete(id: statusId, on: context)
+        guard let status, let originalId = status.$reblog.id,
+              let original = try await statusesService.get(id: originalId, on: context.db) else {
+            context.logger.warning("Cannot find reblog for user '\(userId)' (activity object '\(activityPubObject.id)').")
+            return
+        }
 
-        context.logger.info("Recalculating reblogs for orginal status '\(orginalStatusId)' in local database.")
-        try await statusesService.updateReblogsCount(for: orginalStatusId, on: context.db)
+        try await context.db.transaction { database in
+            try await context.services.notificationsService.deleteReblog(reblog: status, original: original, on: database)
+            try await statusesService.delete(id: status.requireID(), on: context.with(transaction: database))
+            try await statusesService.updateReblogsCount(for: originalId, on: database)
+        }
     }
 
     private func unfollow(sourceActorId: String, activityPubObject: ObjectDto, on context: ExecutionContext) async throws {
@@ -1372,8 +1502,12 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
             return false
         }
 
+        return try await self.isRemoteUserFollowedByAnyone(userId: user.requireID(), on: context)
+    }
+
+    private func isRemoteUserFollowedByAnyone(userId: Int64, on context: ExecutionContext) async throws -> Bool {
         let followers = try await Follow.query(on: context.db)
-            .filter(\.$target.$id == user.requireID())
+            .filter(\.$target.$id == userId)
             .filter(\.$approved == true)
             .join(User.self, on: \Follow.$source.$id == \User.$id)
             .filter(User.self, \.$isLocal == true)
@@ -1400,32 +1534,12 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
         return user?.isSuppressed == true
     }
 
-    private func resolveStatusVisibility(noteDto: NoteDto, activity: ActivityDto) -> StatusVisibility {
-        let publicAddress = "https://www.w3.org/ns/activitystreams#Public"
-
+    private func resolveStatusVisibility(noteDto: NoteDto, activity: ActivityDto, followersCollection: String? = nil) -> StatusVisibility {
         // When the object provides addressing, the envelope must not widen its audience.
         let hasObjectAddressing = noteDto.to != nil || noteDto.cc != nil
         let toActorIds = hasObjectAddressing ? (noteDto.to?.actorIds() ?? []) : (activity.to?.actorIds() ?? [])
         let ccActorIds = hasObjectAddressing ? (noteDto.cc?.actorIds() ?? []) : (activity.cc?.actorIds() ?? [])
-        let allActorIds = toActorIds + ccActorIds
-
-        // Public in "to" means fully public post visible to everyone.
-        if toActorIds.contains(publicAddress) {
-            return .public
-        }
-
-        // Public in "cc" means unlisted/quiet public post shared without direct public addressing.
-        if ccActorIds.contains(publicAddress) {
-            return .quietPublic
-        }
-
-        // Addressing followers collection indicates followers-only visibility.
-        if allActorIds.contains(where: { $0.hasSuffix("/followers") }) {
-            return .followers
-        }
-
-        // If none of the above matched, treat it as direct/mentioned visibility.
-        return .mentioned
+        return StatusVisibility.fromActivityPub(to: toActorIds, cc: ccActorIds, followersCollection: followersCollection)
     }
 
     private func userInboxRecipientId(for requestPath: ActivityPubRequestPath, on context: ExecutionContext) async throws -> Int64? {
@@ -1441,33 +1555,54 @@ final class ActivityPubIncomingService: ActivityPubIncomingServiceType {
         }
     }
 
-    private func localRecipientUserIds(noteDto: NoteDto, activity: ActivityDto, on context: ExecutionContext) async throws -> [Int64] {
-        let publicAddress = "https://www.w3.org/ns/activitystreams#Public"
-        let usersService = context.services.usersService
-        let noteRecipientIds = (noteDto.to?.actorIds() ?? []) + (noteDto.cc?.actorIds() ?? [])
-        let activityRecipientIds = (activity.to?.actorIds() ?? []) + (activity.cc?.actorIds() ?? [])
-        let recipientIds = noteRecipientIds.isEmpty ? activityRecipientIds : noteRecipientIds
+    private func recipientActorIds(noteDto: NoteDto, activity: ActivityDto, followersCollection: String?) -> Set<String> {
+        let hasObjectAddressing = noteDto.to != nil || noteDto.cc != nil
+        let to = hasObjectAddressing ? (noteDto.to?.actorIds() ?? []) : (activity.to?.actorIds() ?? [])
+        let cc = hasObjectAddressing ? (noteDto.cc?.actorIds() ?? []) : (activity.cc?.actorIds() ?? [])
+        return self.recipientActorIds(to: to, cc: cc, actorId: activity.actor.actorIds().first, followersCollection: followersCollection)
+    }
 
-        var userIds: Set<Int64> = []
-        for recipientId in recipientIds {
-            // Skip the global Public address because it is not a concrete local recipient.
-            if recipientId == publicAddress {
-                continue
-            }
+    private func recipientActorIds(to: [String], cc: [String], actorId: String?, followersCollection: String?) -> Set<String> {
+        let excluded = StatusVisibility.publicAddresses.union([actorId, followersCollection].compactMap { $0 })
+        return Set(to + cc).subtracting(excluded)
+    }
 
-            let actorId = recipientId.hasSuffix("/followers")
-                ? String(recipientId.dropLast("/followers".count))
-                : recipientId
-
-            guard let user = try await usersService.get(activityPubProfile: actorId, on: context.db),
-                  user.isLocal else {
-                continue
-            }
-
-            userIds.insert(try user.requireID())
+    private func knownRecipients(actorIds: Set<String>, on context: ExecutionContext) async throws -> [User] {
+        guard actorIds.isEmpty == false else {
+            return []
         }
 
-        return Array(userIds)
+        // Match concrete actor IDs exactly and use the normalized profile index for the lookup.
+        return try await User.query(on: context.db)
+            .filter(\.$activityPubProfileNormalized ~~ Array(Set(actorIds.map { $0.uppercased() })))
+            .filter(\.$activityPubProfile ~~ Array(actorIds))
+            .field(\.$id)
+            .field(\.$activityPubProfile)
+            .field(\.$isLocal)
+            .all()
+    }
+
+    private func recipientIds(noteDto: NoteDto, activity: ActivityDto, followersCollection: String?,
+                              on context: ExecutionContext) async throws
+        -> StatusRecipients {
+        let actorIds = self.recipientActorIds(noteDto: noteDto, activity: activity, followersCollection: followersCollection)
+        let knownRecipients = try await self.knownRecipients(actorIds: actorIds, on: context)
+        return try self.recipientIds(actorIds: actorIds, knownRecipients: knownRecipients)
+    }
+
+    private func recipientIds(actorIds: Set<String>, knownRecipients: [User]) throws -> StatusRecipients {
+        let userIds = Set(try knownRecipients.map { try $0.requireID() })
+        let missingActorIds = actorIds.subtracting(knownRecipients.map(\.activityPubProfile))
+
+        // Addressing grants access to the exact actor identifier. Keep unknown identifiers without fetching their URLs.
+        let unresolvedActorIds = missingActorIds.filter { actorId in
+            guard let url = URL(string: actorId), url.host != nil else {
+                return false
+            }
+            return ["https", "http"].contains(url.scheme?.lowercased() ?? "")
+        }
+
+        return (userIds, unresolvedActorIds)
     }
 
     private func shouldProcessForUserInbox(recipientUserId: Int64,

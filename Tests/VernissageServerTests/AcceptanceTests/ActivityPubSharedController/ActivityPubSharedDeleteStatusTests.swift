@@ -20,6 +20,27 @@ extension ControllersTests {
             self.application = try  await ApplicationManager.shared.application()
         }
 
+        @Test
+        func `Delete removes unresolved actor recipients from a followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createRemoteDirectMessageUser()
+            let status = try await application.createStatus(user: owner, note: "Restricted photo", visibility: .followers, isLocal: false)
+            let grant = StatusActorRecipient(id: application.services.snowflakeService.generate(), statusId: try status.requireID(),
+                activityPubProfile: "https://recipient-\(UUID().uuidString.lowercased()).example/actors/recipient")
+            try await grant.create(on: application.db)
+            let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .delete,
+                id: status.activityPubId + "#delete", actor: .single(ActorDto(id: owner.activityPubProfile)),
+                object: .single(ObjectDto(id: status.activityPubId, type: .tombstone)), summary: nil, signature: nil)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: owner)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await Status.find(status.requireID(), on: application.db) == nil)
+            #expect(try await StatusActorRecipient.find(grant.requireID(), on: application.db) == nil)
+        }
+
         @Test(arguments: ["note", "tombstone", "uri"])
         func `Private Delete accepts supported object forms and repeated delivery preserves one marker`(format: String) async throws {
             // Arrange.

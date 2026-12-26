@@ -118,5 +118,77 @@ extension ControllersTests {
             // Assert.
             #expect(errorResponse.status == HTTPResponseStatus.unauthorized, "Response http status code should be unauthorized (401).")
         }
+
+        @Test
+        func `Unrelated user cannot list reblogs of restricted status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilitylistreblogowner")
+            let reader = try await application.createUser(userName: "visibilitylistreblogreader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+
+            // Act.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/statuses/\(status.requireID())/reblogged", method: .GET)
+
+            // Assert.
+            #expect(response.status == .forbidden)
+        }
+
+        @Test
+        func `Anonymous viewer cannot list a followers-only boost of a public status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "privateboostlistowner")
+            let booster = try await application.createUser(userName: "privateboostlistbooster")
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            _ = try await application.getResponse(as: .user(userName: booster.userName, password: "p@ssword"),
+                                                   to: "/statuses/\(original.requireID())/reblog", method: .POST,
+                                                   data: ReblogRequestDto(visibility: .followers), decodeTo: StatusDto.self)
+
+            // Act.
+            let response = try await application.getResponse(to: "/statuses/\(original.requireID())/reblogged", method: .GET,
+                                                              decodeTo: LinkableResultDto<UserDto>.self)
+
+            // Assert.
+            #expect(response.data.isEmpty)
+        }
+
+        @Test
+        func `Approved follower can list a followers-only boost of a public status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "allowedboostlistowner")
+            let booster = try await application.createUser(userName: "allowedboostlistbooster")
+            let reader = try await application.createUser(userName: "allowedboostlistreader")
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            _ = try await application.getResponse(as: .user(userName: booster.userName, password: "p@ssword"),
+                                                   to: "/statuses/\(original.requireID())/reblog", method: .POST,
+                                                   data: ReblogRequestDto(visibility: .followers), decodeTo: StatusDto.self)
+            _ = try await application.createFollow(sourceId: reader.requireID(), targetId: booster.requireID(), approved: true)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/statuses/\(original.requireID())/reblogged", method: .GET,
+                                                              decodeTo: LinkableResultDto<UserDto>.self)
+
+            // Assert.
+            #expect(response.data.map(\.id) == [booster.stringId()])
+        }
+
+        @Test
+        func `Reblogged users list filters inaccessible boosts before pagination`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "pagedboostlistowner")
+            let publicBooster = try await application.createUser(userName: "pagedboostlistpublic")
+            let privateBooster = try await application.createUser(userName: "pagedboostlistprivate")
+            let original = try await application.createStatus(user: owner, note: "Public original")
+            _ = try await application.createStatus(user: publicBooster, note: nil, reblogId: original.requireID())
+            _ = try await application.createStatus(user: privateBooster, note: nil, visibility: .followers, reblogId: original.requireID())
+
+            // Act.
+            let response = try await application.getResponse(to: "/statuses/\(original.requireID())/reblogged?limit=1", method: .GET,
+                                                              decodeTo: LinkableResultDto<UserDto>.self)
+
+            // Assert.
+            #expect(response.data.map(\.id) == [publicBooster.stringId()])
+        }
     }
 }

@@ -9,6 +9,11 @@ import ActivityPubKit
 import Fluent
 import Vapor
 import Testing
+import Foundation
+
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 extension ControllersTests {
     @Suite("ActivityPubShared (POST /shared/inbox [Create])", .serialized, .tags(.shared))
@@ -709,6 +714,288 @@ extension ControllersTests {
                 userId: blocking.requireID(), on: context)
             #expect(afterSmaller.summary == "Only you")
             #expect(afterSmaller.hasUnreadMessages)
+        }
+
+        @Test
+        func `Create records the edit version of an already edited remote note`() async throws {
+            // Arrange.
+            let author = try await application.createRemoteDirectMessageUser()
+            let local = try await application.createDirectMessageUser()
+            let parent = try await application.createStatus(user: local, note: "Public parent")
+            let activity = self.replyActivity(author: author, parent: parent, to: ["https://www.w3.org/ns/activitystreams#Public"],
+                updated: "2026-10-11T10:00:00Z")
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+            #expect(status.activityPubUpdatedAt?.toISO8601String() == "2026-10-11T10:00:00.000Z")
+            #expect(status.updatedByUserAt == status.activityPubUpdatedAt)
+        }
+
+        @Test
+        func `Followers-only Create recognizes the author's advertised custom collection`() async throws {
+            // Arrange.
+            let author = try await application.createRemoteDirectMessageUser()
+            author.userFollowers = "https://remote.example/collections/subscribers.json"
+            try await author.save(on: application.db)
+            let follower = try await application.createUser(userName: "customcollectionfollower")
+            let outsider = try await application.createUser(userName: "customcollectionoutsider")
+            _ = try await application.createFollow(sourceId: follower.requireID(), targetId: author.requireID(), approved: true)
+            let parent = try await application.createStatus(user: follower, note: "Public parent")
+            let activity = self.replyActivity(author: author, parent: parent, to: [try #require(author.userFollowers)])
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try #require(try await Status.query(on: application.db)
+                .filter(\.$activityPubId == noteId).first())
+            #expect(status.visibility == .followers)
+            let context = Request(application: application, on: application.eventLoopGroup.next()).executionContext
+            #expect(try await application.services.statusesService.can(view: status, userId: follower.requireID(), on: context))
+            #expect(try await application.services.statusesService.can(view: status, userId: outsider.requireID(), on: context) == false)
+        }
+
+        @Test
+        func `Explicitly addressed remote actor can reply to a followers-only remote note`() async throws {
+            // Arrange.
+            let local = try await application.createDirectMessageUser()
+            let author = try await application.createRemoteDirectMessageUser()
+            let recipient = try await application.createRemoteDirectMessageUser()
+            let original = try await application.createStatus(user: local, note: "Public parent")
+            let parentActivity = self.replyActivity(author: author, parent: original, to: [try #require(author.followersCollection)],
+                cc: [local.activityPubProfile, recipient.activityPubProfile])
+            _ = try await application.receiveSignedPrivateActivity(parentActivity, sender: author)
+            let parentId = try #require(parentActivity.object.objects().first?.id)
+            let parent = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == parentId).first())
+            let reply = self.replyActivity(author: recipient, parent: parent, to: [try #require(recipient.followersCollection)],
+                cc: [local.activityPubProfile, author.activityPubProfile])
+            let noteId = try #require(reply.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(reply, sender: recipient)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(parent.visibility == .followers)
+            let recipients = try await StatusRecipient.query(on: application.db).filter(\.$status.$id == parent.requireID()).all()
+            #expect(Set(recipients.map { $0.$user.id }) == Set([try local.requireID(), try recipient.requireID()]))
+            let storedReply = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+            #expect(storedReply.$replyToStatus.id == parent.id)
+            #expect(storedReply.visibility == .followers)
+        }
+
+        @Test
+        func `Followers-only Create stores an unknown recipient identifier without downloading a profile`() async throws {
+            // Arrange.
+            let local = try await application.createDirectMessageUser()
+            let author = try await application.createRemoteDirectMessageUser()
+            let original = try await application.createStatus(user: local, note: "Public parent")
+            let host = "recipient-\(UUID().uuidString.lowercased().prefix(12)).example"
+            let recipientActorId = "https://\(host)/actors/recipient"
+            let fixture = ActorProfileURLProtocol.Fixture(url: try #require(URL(string: recipientActorId)), body: Data("{}".utf8))
+            ActorProfileURLProtocol.fixtures.withLock { $0[host] = fixture }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [ActorProfileURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            let originalDownloadService = application.services.activityPubDownloadUserService
+            application.services.activityPubDownloadUserService = ActivityPubDownloadUserService(urlSession: session)
+            defer {
+                application.services.activityPubDownloadUserService = originalDownloadService
+                session.invalidateAndCancel()
+                ActorProfileURLProtocol.fixtures.withLock { $0[host] = nil }
+            }
+            let activity = self.replyActivity(author: author, parent: original, to: [try #require(author.followersCollection)],
+                cc: [local.activityPubProfile, recipientActorId])
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(fixture.requestURL.withLock { $0 } == nil)
+            #expect(try await application.services.usersService.get(activityPubProfile: recipientActorId, on: application.db) == nil)
+            let status = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+            let recipients = try await StatusActorRecipient.query(on: application.db).filter(\.$status.$id == status.requireID()).all()
+            #expect(recipients.map(\.activityPubProfile) == [recipientActorId])
+        }
+
+        @Test
+        func `An explicitly addressed remote actor can reply after its profile becomes available`() async throws {
+            // Arrange.
+            let local = try await application.createDirectMessageUser()
+            let author = try await application.createRemoteDirectMessageUser()
+            let original = try await application.createStatus(user: local, note: "Public parent")
+            let recipientActorId = "https://recipient-\(UUID().uuidString.lowercased()).example/actors/recipient"
+            let parentActivity = self.replyActivity(author: author, parent: original, to: [try #require(author.followersCollection)],
+                cc: [local.activityPubProfile, recipientActorId])
+            _ = try await application.receiveSignedPrivateActivity(parentActivity, sender: author)
+            let parentId = try #require(parentActivity.object.objects().first?.id)
+            let parent = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == parentId).first())
+            let recipient = try await application.createRemoteDirectMessageUser(activityPubProfile: recipientActorId)
+            let reply = self.replyActivity(author: recipient, parent: parent, to: [try #require(recipient.followersCollection)],
+                cc: [local.activityPubProfile, author.activityPubProfile])
+            let noteId = try #require(reply.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(reply, sender: recipient)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let storedReply = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first())
+            #expect(storedReply.$replyToStatus.id == parent.id)
+            #expect(storedReply.visibility == .followers)
+        }
+
+        @Test
+        func `An unresolved recipient identifier does not grant access to a different remote actor`() async throws {
+            // Arrange.
+            let local = try await application.createDirectMessageUser()
+            let author = try await application.createRemoteDirectMessageUser()
+            let original = try await application.createStatus(user: local, note: "Public parent")
+            let recipientActorId = "https://recipient-\(UUID().uuidString.lowercased()).example/actors/recipient"
+            let parentActivity = self.replyActivity(author: author, parent: original, to: [try #require(author.followersCollection)],
+                cc: [local.activityPubProfile, recipientActorId])
+            _ = try await application.receiveSignedPrivateActivity(parentActivity, sender: author)
+            let parentId = try #require(parentActivity.object.objects().first?.id)
+            let parent = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == parentId).first())
+            let outsider = try await application.createRemoteDirectMessageUser(
+                activityPubProfile: recipientActorId.replacingOccurrences(of: "/recipient", with: "/RECIPIENT")
+            )
+            let reply = self.replyActivity(author: outsider, parent: parent, to: [try #require(outsider.followersCollection)],
+                cc: [local.activityPubProfile, author.activityPubProfile])
+            let noteId = try #require(reply.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(reply, sender: outsider)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first() == nil)
+        }
+
+        @Test
+        func `Unaddressed remote actor cannot reply to a followers-only remote note`() async throws {
+            // Arrange.
+            let local = try await application.createDirectMessageUser()
+            let author = try await application.createRemoteDirectMessageUser()
+            let outsider = try await application.createRemoteDirectMessageUser()
+            let original = try await application.createStatus(user: local, note: "Public parent")
+            let parentActivity = self.replyActivity(author: author, parent: original, to: [try #require(author.followersCollection)],
+                cc: [local.activityPubProfile])
+            _ = try await application.receiveSignedPrivateActivity(parentActivity, sender: author)
+            let parentId = try #require(parentActivity.object.objects().first?.id)
+            let parent = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == parentId).first())
+            let reply = self.replyActivity(author: outsider, parent: parent, to: [try #require(outsider.followersCollection)],
+                cc: [local.activityPubProfile, author.activityPubProfile])
+            let noteId = try #require(reply.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(reply, sender: outsider)
+
+            // Assert.
+            #expect(response.status == .ok)
+            #expect(try await Status.query(on: application.db).filter(\.$activityPubId == noteId).first() == nil)
+        }
+
+        @Test
+        func `Create addressed to another actor's followers does not grant access to the author's followers`() async throws {
+            // Arrange.
+            let author = try await application.createRemoteDirectMessageUser()
+            let follower = try await application.createUser(userName: "foreigncollectionfollower")
+            let otherActor = try await application.createUser(userName: "foreigncollectionowner", isLocal: false)
+            _ = try await application.createFollow(sourceId: follower.requireID(), targetId: author.requireID(), approved: true)
+            let parent = try await application.createStatus(user: follower, note: "Public parent")
+            let activity = self.replyActivity(author: author, parent: parent, to: [try #require(otherActor.userFollowers)])
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try await Status.query(on: application.db)
+                .filter(\.$activityPubId == noteId).first()
+            #expect(status == nil)
+        }
+
+        @Test
+        func `Create resolves an explicit actor whose identifier ends with followers`() async throws {
+            // Arrange.
+            let sender = try await application.createRemoteDirectMessageUser()
+            let recipient = try await application.createDirectMessageUser()
+            recipient.activityPubProfile += "/followers"
+            recipient.activityPubProfileNormalized = recipient.activityPubProfile.uppercased()
+            try await recipient.save(on: application.db)
+            let note = privateActivityPubNote(sender: sender, recipients: [recipient])
+
+            // Act.
+            let response = try await application.receivePrivateActivityPubNote(note, sender: sender)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try #require(try await Status.query(on: application.db).filter(\.$activityPubId == note.id).first())
+            #expect(status.visibility == .mentioned)
+            let context = Request(application: application, on: application.eventLoopGroup.next()).executionContext
+            #expect(try await application.services.statusesService.can(view: status, userId: recipient.requireID(), on: context))
+        }
+
+        @Test(arguments: ["Public", "as:Public"])
+        func `Create recognizes compact public addresses in to`(address: String) async throws {
+            // Arrange.
+            let author = try await application.createRemoteDirectMessageUser()
+            let owner = try await application.createDirectMessageUser()
+            let parent = try await application.createStatus(user: owner, note: "Public parent")
+            let activity = self.replyActivity(author: author, parent: parent, to: [address])
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try #require(try await Status.query(on: application.db)
+                .filter(\.$activityPubId == noteId).first())
+            #expect(status.visibility == .public)
+        }
+
+        @Test(arguments: ["Public", "as:Public"])
+        func `Create recognizes compact public addresses in cc as quiet public`(address: String) async throws {
+            // Arrange.
+            let author = try await application.createRemoteDirectMessageUser()
+            let owner = try await application.createDirectMessageUser()
+            let parent = try await application.createStatus(user: owner, note: "Public parent")
+            let activity = self.replyActivity(author: author, parent: parent, to: [try #require(author.userFollowers)], cc: [address])
+            let noteId = try #require(activity.object.objects().first?.id)
+
+            // Act.
+            let response = try await application.receiveSignedPrivateActivity(activity, sender: author)
+
+            // Assert.
+            #expect(response.status == .ok)
+            let status = try #require(try await Status.query(on: application.db)
+                .filter(\.$activityPubId == noteId).first())
+            #expect(status.visibility == .quietPublic)
+        }
+
+        private func replyActivity(author: User, parent: Status, to: [String], cc: [String] = [], updated: String? = nil) -> ActivityDto {
+            let noteId = author.activityPubProfile + "/statuses/" + UUID().uuidString
+            let note = NoteDto(id: noteId, summary: nil, inReplyTo: parent.activityPubId, published: nil, updated: updated,
+                               url: noteId, attributedTo: author.activityPubProfile,
+                               to: .multiple(to.map { ActorDto(id: $0) }), cc: .multiple(cc.map { ActorDto(id: $0) }),
+                               sensitive: false, atomUri: nil, inReplyToAtomUri: nil, conversation: nil,
+                               content: "Reply", attachment: nil, tag: nil)
+            return ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .create,
+                                       id: noteId + "/activity", actor: .single(ActorDto(id: author.activityPubProfile)), to: note.to, cc: note.cc,
+                                       object: .single(ObjectDto(id: noteId, type: .note,
+                                       object: note)), summary: nil, signature: nil, published: nil)
         }
     }
 }

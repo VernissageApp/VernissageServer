@@ -442,4 +442,41 @@ extension Status {
                 .update()
         }
     }
+
+    struct CreateReblogUserIndex: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase.raw("""
+                    CREATE INDEX \(ident: "\(Status.schema)_reblogId_userIdIndex")
+                    ON \(ident: Status.schema) (\(ident: "reblogId"), \(ident: "userId"))
+                    WHERE \(ident: "reblogId") IS NOT NULL
+                    """).run()
+            }
+        }
+
+        func revert(on database: Database) async throws {
+            if let sqlDatabase = database as? SQLDatabase {
+                try await sqlDatabase
+                    .drop(index: "\(Status.schema)_reblogId_userIdIndex")
+                    .on(Status.schema)
+                    .run()
+            }
+        }
+    }
+
+    struct AddActivityPubUpdatedAt: AsyncMigration {
+        func prepare(on database: Database) async throws {
+            try await database
+                .schema(Status.schema)
+                .field("activityPubUpdatedAt", .datetime)
+                .update()
+        }
+
+        func revert(on database: Database) async throws {
+            try await database
+                .schema(Status.schema)
+                .deleteField("activityPubUpdatedAt")
+                .update()
+        }
+    }
 }

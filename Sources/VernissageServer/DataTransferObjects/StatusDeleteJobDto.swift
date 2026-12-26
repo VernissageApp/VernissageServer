@@ -11,7 +11,16 @@ struct StatusDeleteJobDto {
     var statusId: Int64
     var activityPubStatusId: String
     var isDirectMessage: Bool
-    var directMessage: DirectMessageDeleteJobDto?
+    var directMessage: StatusDeleteAudienceDto?
+
+    /// Effective visibility captured before deletion. Optional for jobs created by older versions.
+    var visibility: StatusVisibility? = nil
+
+    /// Confirmed remote delivery destinations for a restricted status or boost.
+    var restrictedAudience: StatusDeleteAudienceDto? = nil
+
+    /// A restricted boost is removed with Undo Announce, using its captured delivery destinations.
+    var unreblog: ActivityPubUnreblogDto? = nil
 }
 
 extension StatusDeleteJobDto: Content { }

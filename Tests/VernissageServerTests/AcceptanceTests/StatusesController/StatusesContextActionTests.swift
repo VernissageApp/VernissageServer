@@ -302,5 +302,43 @@ extension ControllersTests {
             // Assert.
             #expect(errorResponse.status == HTTPResponseStatus.badRequest, "Response http status code should be bad request (400).")
         }
+
+        @Test
+        func `Public reply context omits a restricted ancestor for anonymous viewers`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityancestorowner")
+            let commenter = try await application.createUser(userName: "visibilityancestorcommenter")
+            let original = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let reply = try await application.createStatus(user: commenter, note: "Visible reply")
+            reply.$replyToStatus.id = original.id
+            try await reply.save(on: application.db)
+
+            // Act.
+            let response = try await application.getResponse(to: "/statuses/\(reply.requireID())/context", method: .GET,
+                                                              decodeTo: StatusContextDto.self)
+
+            // Assert.
+            #expect(response.ancestors.isEmpty)
+        }
+
+        @Test
+        func `Public reply context includes a restricted ancestor for its approved follower`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityancestorallowedowner")
+            let reader = try await application.createUser(userName: "visibilityancestorallowedreader")
+            let original = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let reply = try await application.createStatus(user: reader, note: "Visible reply")
+            reply.$replyToStatus.id = original.id
+            try await reply.save(on: application.db)
+            _ = try await application.createFollow(sourceId: reader.requireID(), targetId: owner.requireID(), approved: true)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/statuses/\(reply.requireID())/context", method: .GET,
+                                                              decodeTo: StatusContextDto.self)
+
+            // Assert.
+            #expect(response.ancestors.map(\.id) == [original.stringId()])
+        }
     }
 }

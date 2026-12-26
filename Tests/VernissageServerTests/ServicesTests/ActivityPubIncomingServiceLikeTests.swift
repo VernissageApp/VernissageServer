@@ -58,4 +58,28 @@ struct ActivityPubIncomingServiceLikeTests {
             type: .favourite, to: booster.requireID(), by: remote.requireID(), statusId: boost.requireID()) == nil)
     }
 
+    @Test
+    func `Remote actor cannot like a followers-only status without access`() async throws {
+        // Arrange.
+        let owner = try await application.createUser(userName: "likevisibilityowner")
+        let remote = try await application.createUser(userName: "likevisibilityremote", isLocal: false)
+        remote.activityPubProfile = "https://visibility.example/actors/reader"
+        remote.activityPubProfileNormalized = remote.activityPubProfile.uppercased()
+        try await remote.save(on: application.db)
+        let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+        let activity = ActivityDto(context: .single(ContextDto(value: "https://www.w3.org/ns/activitystreams")), type: .like,
+                                   id: remote.activityPubProfile + "/activities/like", actor: .single(ActorDto(id: remote.activityPubProfile)),
+                                   object: .single(ObjectDto(id: status.activityPubId)), summary: nil, signature: nil)
+        let request = ActivityPubRequestDto(activity: activity, headers: [:], bodyHash: nil, bodyValue: "{}",
+                                            httpMethod: .post, httpPath: .sharedInbox, receivedAt: Date())
+        let context = application.getQueueContext(queueName: .apStatus)
+
+        // Act.
+        try await ActivityPubIncomingService().like(activityPubRequest: request, on: context.executionContext)
+
+        // Assert.
+        let count = try await StatusFavourite.query(on: application.db).filter(\.$status.$id == status.requireID()).count()
+        #expect(count == 0)
+    }
+
 }

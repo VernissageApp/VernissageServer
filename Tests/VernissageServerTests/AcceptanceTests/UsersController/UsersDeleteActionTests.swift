@@ -28,6 +28,10 @@ extension ControllersTests {
             let user = try await application.createUser(userName: "cleareddeleted", email: email, name: "Display Name", bio: "Personal bio")
             user.reason = "Personal registration reason"
             try await user.save(on: application.db)
+            let userId = try user.requireID()
+            let deviceToken = try await application.services.trustedDevicesService.issue(
+                id: application.services.snowflakeService.generate(), userId: userId, replacing: nil, on: application.db
+            )
 
             // Act.
             let response = try await application.sendRequest(
@@ -45,6 +49,8 @@ extension ControllersTests {
             #expect(deletedUser.reason == nil)
             #expect(deletedUser.queryNormalized == "")
             #expect(deletedUser.deletedAt != nil)
+            let deviceStillTrusted = try await application.services.trustedDevicesService.isTrusted(deviceToken.value, for: userId, on: application.db)
+            #expect(deviceStillTrusted == false)
         }
 
         @Test

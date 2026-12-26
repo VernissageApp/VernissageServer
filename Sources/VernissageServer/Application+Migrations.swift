@@ -246,5 +246,13 @@ extension Application {
         self.migrations.add(User.ClearDeletedLocalUserDetails())
         self.migrations.add(Attachment.AddOriginalImagePreserved())
         self.migrations.add(AttachmentHistory.AddOriginalImagePreserved())
+        self.migrations.add(TrustedDevice.CreateTrustedDevices())
+        self.migrations.add(RefreshToken.CreateTokenIndex())
+        self.migrations.add(User.AddUserFollowersField())
+        self.migrations.add(Notification.AddReblogStatus())
+        self.migrations.add(Status.CreateReblogUserIndex())
+        self.migrations.add(StatusActorRecipient.CreateStatusActorRecipients())
+        self.migrations.add(Status.AddActivityPubUpdatedAt())
+        self.migrations.add(StatusActivityPubEvent.AddReblogStatusId())
     }
 }

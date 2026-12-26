@@ -165,5 +165,23 @@ extension ControllersTests {
             #expect(statusesFromApi.data[2].note == "Since favourited note 8", "Third status is not visible.")
             #expect(statusesFromApi.data[3].note == "Since favourited note 7", "Fourth status is not visible.")
         }
+
+        @Test
+        func `Favourites omit previously accessible followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilitysavedowner")
+            let reader = try await application.createUser(userName: "visibilitysavedreader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let follow = try await application.createFollow(sourceId: reader.requireID(), targetId: owner.requireID(), approved: true)
+            _ = try await application.createStatusFavourite(statusId: status.requireID(), userId: reader.requireID())
+            try await follow.delete(on: application.db)
+
+            // Act.
+            let response = try await application.getResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                              to: "/favourites", method: .GET, decodeTo: LinkableResultDto<StatusDto>.self)
+
+            // Assert.
+            #expect(response.data.isEmpty)
+        }
     }
 }

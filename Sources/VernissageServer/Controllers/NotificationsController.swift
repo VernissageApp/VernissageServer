@@ -6,6 +6,7 @@
 
 import Vapor
 import Fluent
+import FluentSQL
 import ActivityPubKit
 
 extension NotificationsController: RouteCollection {
@@ -105,6 +106,10 @@ struct NotificationsController {
         let usersService = request.application.services.usersService
         
         let notifications = try await notificationsService.list(for: authorizationPayloadId, linkableParams: linkableParams, on: request.db)
+        let statusesService = request.application.services.statusesService
+        let statuses = notifications.compactMap(\.status) + notifications.compactMap(\.mainStatus)
+        let visibleStatuses = try await statusesService.visible(statuses: statuses, userId: authorizationPayloadId, on: request.executionContext)
+        let visibleStatusIds = Set(visibleStatuses.compactMap(\.id))
 
         let notificationDtos = await notifications.asyncMap({
             let notificationTypeDto = NotificationTypeDto.from($0.notificationType)
@@ -116,8 +121,8 @@ struct NotificationsController {
                                                        attachFeatured: false,
                                                        on: request.executionContext)
 
-            let statusDto = await self.convertToDto($0.status, on: request)
-            let directConversationId = $0.status?.$directConversation.id
+            let statusDto = await self.convertToDto($0.status, visibleStatusIds: visibleStatusIds, on: request)
+            let directConversationId = statusDto == nil ? nil : $0.status?.$directConversation.id
             let conversationId: String? = if let directConversationId {
                 String(directConversationId)
             } else {
@@ -125,7 +130,9 @@ struct NotificationsController {
             }
 
             // Direct-message notifications never expose a potentially inaccessible conversation ancestor.
-            let mainStatusDto = directConversationId == nil ? await self.convertToDto($0.mainStatus, on: request) : nil
+            let mainStatusDto = $0.status?.$directConversation.id == nil
+                ? await self.convertToDto($0.mainStatus, visibleStatusIds: visibleStatusIds, on: request)
+                : nil
 
             return NotificationDto(id: $0.stringId(),
                                    notificationType: notificationTypeDto,
@@ -219,6 +226,7 @@ struct NotificationsController {
         guard let _ = try await Notification.query(on: request.db)
             .filter(\.$user.$id == authorizationPayloadId)
             .filter(\.$id == notificationId)
+            .filter(.sql(embed: NotificationsService.visibilityFilter(userId: authorizationPayloadId)))
             .first() else {
             throw EntityNotFoundError.notificationNotFound
         }
@@ -237,8 +245,8 @@ struct NotificationsController {
         return HTTPResponseStatus.ok
     }
     
-    private func convertToDto(_ status: Status?, on request: Request) async -> StatusDto? {
-        guard let status else {
+    private func convertToDto(_ status: Status?, visibleStatusIds: Set<Int64>, on request: Request) async -> StatusDto? {
+        guard let status, let id = status.id, visibleStatusIds.contains(id) else {
             return nil
         }
         

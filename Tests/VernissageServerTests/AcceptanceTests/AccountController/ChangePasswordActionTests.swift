@@ -22,7 +22,11 @@ extension ControllersTests {
         func `Password should be changed when authorized user change password`() async throws {
             
             // Arrange.
-            _ = try await application.createUser(userName: "markuswhite")
+            let user = try await application.createUser(userName: "markuswhite")
+            let userId = try user.requireID()
+            let deviceToken = try await application.services.trustedDevicesService.issue(
+                id: application.services.snowflakeService.generate(), userId: userId, replacing: nil, on: application.db
+            )
             let changePasswordRequestDto = ChangePasswordRequestDto(currentPassword: "p@ssword", newPassword: "newP@ssword")
             
             // Act.
@@ -35,6 +39,8 @@ extension ControllersTests {
             
             // Assert.
             #expect(response.status == HTTPResponseStatus.ok, "Response http status code should be ok (200).")
+            let deviceStillTrusted = try await application.services.trustedDevicesService.isTrusted(deviceToken.value, for: userId, on: application.db)
+            #expect(deviceStillTrusted == false)
             let newLoginRequestDto = LoginRequestDto(userNameOrEmail: "markuswhite", password: "newP@ssword")
             let newAccessTokenDto = try await application.getResponse(
                 to: "/account/login",

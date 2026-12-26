@@ -57,7 +57,7 @@ protocol ActivityPubOutgoingStatusServiceType: Sendable {
     /// - Parameters:
     ///   - status: The status to remove, with its author loaded.
     ///   - context: The execution context providing database access.
-    /// - Returns: The deletion job, including an immutable delivery snapshot for direct messages.
+    /// - Returns: The deletion job, including an immutable delivery snapshot for restricted statuses.
     func prepareDeletePayload(status: Status, on context: ExecutionContext) async throws -> StatusDeleteJobDto
 
     /// Deletes a remote status using the delivery data captured when the job was created.
@@ -147,6 +147,11 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             return
         }
 
+        guard status.visibility != .mentioned || status.$directConversation.id != nil else {
+            try await statusActivityPubEvent.error("Cannot publish a legacy mentioned status.", on: context)
+            return
+        }
+
         // Private key is required for sending ActivityPub request.
         guard let privateKey = try await self.getPrivateKey(statusActivityPubEvent: statusActivityPubEvent, on: context) else {
             if status.$directConversation.id != nil {
@@ -179,6 +184,8 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
                 .with(\.$user)
                 .all()
             allowedInboxes = Set(recipients.map(\.user).filter { $0.isLocal == false }.compactMap(\.userInbox))
+        } else if status.visibility == .followers {
+            allowedInboxes = try await statusesService.followersOnlyInboxes(for: status, on: context)
         } else {
             allowedInboxes = []
         }
@@ -192,8 +199,10 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
         for (index, eventItem) in eventItemsToProceed.enumerated() {
             try await eventItem.start(on: context)
 
-            guard isDirectMessage == false || allowedInboxes.contains(eventItem.url) else {
-                try await eventItem.error("Destination is not an explicit direct-message recipient inbox.", on: context)
+            guard (isDirectMessage == false && status.visibility != .followers) || allowedInboxes.contains(eventItem.url) else {
+                let message = isDirectMessage ? "Destination is not an explicit direct-message recipient inbox."
+                    : "Destination is outside the status audience."
+                try await eventItem.error(message, on: context)
                 continue
             }
 
@@ -259,6 +268,11 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             return
         }
 
+        guard status.visibility != .mentioned else {
+            try await statusActivityPubEvent.error("Cannot publish an update of a mentioned status.", on: context)
+            return
+        }
+
         // Private key is required for sending ActivityPub request.
         guard let privateKey = try await self.getPrivateKey(statusActivityPubEvent: statusActivityPubEvent, on: context) else {
             return
@@ -282,12 +296,19 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
         // Prepare note DTO object.
         let noteDto = try await statusesService.note(basedOn: status, replyToStatus: replyToStatus, on: context)
 
+        let allowedInboxes = status.visibility == .followers ? try await statusesService.followersOnlyInboxes(for: status, on: context) : []
+
         // Try to send update only to hosts which we didn't sent update yet.
         let eventItemsToProceed = statusActivityPubEvent.statusActivityPubEventItems.filter { $0.isSuccess == nil }
 
         // Send updated note to all inboxes.
         for (index, eventItem) in eventItemsToProceed.enumerated() {
             try await eventItem.start(on: context)
+
+            guard status.visibility != .followers || allowedInboxes.contains(eventItem.url) else {
+                try await eventItem.error("Destination is outside the status audience.", on: context)
+                continue
+            }
 
             // Translate string into URL.
             guard let sharedInboxUrl = URL(string: eventItem.url) else {
@@ -336,7 +357,21 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
     
     public func prepareDeletePayload(status: Status, on context: ExecutionContext) async throws -> StatusDeleteJobDto {
         let isDirectMessage = status.$directConversation.id != nil
-        var directMessage: DirectMessageDeleteJobDto?
+        var visibility = status.visibility
+        let original: Status? = if let originalId = status.$reblog.id {
+            try await Status.query(on: context.db).filter(\.$id == originalId).with(\.$user).first()
+        } else {
+            nil
+        }
+        if visibility.isPublic, status.$reblog.id != nil,
+           original?.canReblog(by: status.$user.id, visibility: visibility) != true {
+            // Old public reblogs of restricted originals still have restricted effective visibility.
+            visibility = .followers
+        }
+
+        var directMessage: StatusDeleteAudienceDto?
+        var restrictedAudience: StatusDeleteAudienceDto?
+        var unreblog: ActivityPubUnreblogDto?
 
         if isDirectMessage {
             let audience = try await StatusRecipient.query(on: context.db)
@@ -344,11 +379,48 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
                 .with(\.$user)
                 .all()
 
-            directMessage = DirectMessageDeleteJobDto(
+            directMessage = StatusDeleteAudienceDto(
                 actorId: status.user.activityPubProfile,
                 privateKey: status.user.privateKey,
                 recipientActorIds: audience.map { $0.user.activityPubProfile },
                 recipientInboxes: audience.map(\.user).filter { $0.isLocal == false }.map(\.userInbox))
+        } else if visibility.isPublic == false {
+            let inboxes: [String]
+            if let original, original.reblogRetractionVisibility(by: status.$user.id, visibility: status.visibility) == .followers {
+                // Capture the exact Announce recipients before deleting its local boost.
+                inboxes = try await context.services.statusesService.reblogDeliveryInboxes(for: status, on: context)
+                unreblog = try ActivityPubUnreblogDto(activityPubStatusId: status.activityPubId,
+                    activityPubProfile: status.user.activityPubProfile, published: status.createdAt ?? Date(),
+                    activityPubReblogProfile: original.user.activityPubProfile, activityPubReblogStatusId: original.activityPubId,
+                    statusId: status.requireID(), userId: status.$user.id, orginalStatusId: original.requireID(),
+                    visibility: .followers, recipientInboxes: inboxes)
+            } else {
+                // A private original may also have been delivered inline in its author's self-boost.
+                // Keep those destinations even if the boost has since been removed locally.
+                inboxes = try await StatusActivityPubEventItem.query(on: context.db)
+                    .join(StatusActivityPubEvent.self, on: \StatusActivityPubEventItem.$statusActivityPubEvent.$id == \StatusActivityPubEvent.$id)
+                    .filter(StatusActivityPubEvent.self, \.$status.$id == status.requireID())
+                    .group(.or) { group in
+                        group.filter(StatusActivityPubEvent.self, \.$type ~~ [.create, .update])
+                        if status.visibility == .followers, status.$reblog.id == nil {
+                            group.group(.and) { selfBoosts in
+                                selfBoosts.filter(StatusActivityPubEvent.self, \.$type == .announce)
+                                selfBoosts.filter(StatusActivityPubEvent.self, \.$user.$id == status.$user.id)
+                                selfBoosts.filter(StatusActivityPubEvent.self, \.$reblogStatusId != nil)
+                            }
+                        }
+                    }
+                    .filter(\.$isSuccess == true)
+                    .field(\.$url)
+                    .unique()
+                    .all(\.$url)
+            }
+
+            restrictedAudience = StatusDeleteAudienceDto(
+                actorId: status.user.activityPubProfile,
+                privateKey: status.user.privateKey,
+                recipientActorIds: ["\(status.user.activityPubProfile)/followers"],
+                recipientInboxes: inboxes.map(Optional.some))
         }
 
         return try StatusDeleteJobDto(
@@ -356,7 +428,10 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             statusId: status.requireID(),
             activityPubStatusId: status.activityPubId,
             isDirectMessage: isDirectMessage,
-            directMessage: directMessage)
+            directMessage: directMessage,
+            visibility: visibility,
+            restrictedAudience: restrictedAudience,
+            unreblog: unreblog)
     }
 
     public func delete(basedOn payload: StatusDeleteJobDto, on context: ExecutionContext) async throws {
@@ -366,8 +441,36 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
                 throw Abort(.internalServerError, reason: "Missing direct-message Delete delivery snapshot.")
             }
 
-            try await deleteDirectMessage(directMessage, statusActivityPubId: payload.activityPubStatusId, on: context)
+            try await self.deleteRestricted(directMessage, statusActivityPubId: payload.activityPubStatusId, on: context)
 
+            return
+        }
+
+        // Old unlist jobs can still be reconstructed from their stored status and delivery history.
+        // If a legacy Delete already removed that data, its audience cannot safely be recovered.
+        guard let visibility = payload.visibility else {
+            guard let status = try await Status.query(on: context.db)
+                .filter(\.$id == payload.statusId)
+                .filter(\.$user.$id == payload.userId)
+                .filter(\.$activityPubId == payload.activityPubStatusId)
+                .filter(\.$isLocal == true)
+                .with(\.$user)
+                .first() else {
+                throw Abort(.internalServerError, reason: "Missing status visibility in Delete job.")
+            }
+
+            let upgradedPayload = try await self.prepareDeletePayload(status: status, on: context)
+            try await self.delete(basedOn: upgradedPayload, on: context)
+            return
+        }
+
+        if visibility.isPublic == false {
+            guard let audience = payload.restrictedAudience else {
+                throw Abort(.internalServerError, reason: "Missing restricted status Delete delivery snapshot.")
+            }
+
+            try await self.deleteRestricted(audience, statusActivityPubId: payload.activityPubStatusId,
+                                            unreblog: payload.unreblog, on: context)
             return
         }
 
@@ -415,7 +518,8 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             }
 
             context.logger.info("[\(index + 1)/\(sharedInboxesSet.count)] Sending status delete: '\(statusActivityPubId)' to shared inbox: '\(sharedInboxUrl.absoluteString)'.")
-            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent, host: sharedInboxUrl.host)
+            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent,
+                                                      host: sharedInboxUrl.host, urlSession: self.urlSession)
 
             do {
                 try await activityPubClient.delete(actorId: user.activityPubProfile, statusId: statusActivityPubId, on: sharedInboxUrl)
@@ -625,15 +729,39 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             return
         }
 
-        guard let activityPubReblog else {
-            let errorMessage = "Status announce: '\(status.stringId() ?? "")' cannot be send to shared inbox. Missing announce data."
-
-            // Mark event as finished with error.
-            try await statusActivityPubEvent.error(errorMessage, on: context)
-
-            context.logger.warning("\(errorMessage)")
+        guard let activityPubReblog,
+              let reblog = try await Status.query(on: context.db)
+                .filter(\.$activityPubId == activityPubReblog.activityPubStatusId)
+                .first(),
+              reblog.isLocal, reblog.$user.id == statusActivityPubEvent.$user.id,
+              reblog.$reblog.id == status.id,
+              statusActivityPubEvent.reblogStatusId == nil || statusActivityPubEvent.reblogStatusId == reblog.id,
+              status.canReblog(by: reblog.$user.id, visibility: reblog.visibility),
+              let visibility = reblog.visibility.announceVisibility else {
+            try await statusActivityPubEvent.error("Cannot announce a missing boost or an original outside its permitted audience.", on: context)
             return
         }
+
+        // Old queued events may not have their exact reblog identity stored yet.
+        if statusActivityPubEvent.reblogStatusId == nil {
+            statusActivityPubEvent.reblogStatusId = try reblog.requireID()
+            try await statusActivityPubEvent.save(on: context.db)
+        }
+
+        // Re-evaluate the current audience before sending a previously queued restricted boost.
+        var allowedInboxes: Set<String> = []
+        if reblog.visibility == .followers {
+            let followers = try await context.services.followsService.getFollowersOfSharedInboxes(followersOf: reblog.$user.id, on: context)
+            allowedInboxes = Set(followers)
+            if status.user.isLocal == false, let inbox = status.user.sharedInbox ?? status.user.userInbox {
+                allowedInboxes.insert(inbox)
+            }
+        }
+
+        // A private self-boost can carry its author's original note to followers without requiring a public fetch.
+        let originalNote = status.visibility == .followers
+            ? try await context.services.statusesService.note(basedOn: status, replyToStatus: nil, on: context)
+            : nil
 
         // Download suspended servers list.
         let suspendedServers = await suspendedServersService.getSnapshot(on: context)
@@ -643,7 +771,10 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
 
         // Send updated note to all inboxes.
         for (index, eventItem) in eventItemsToProceed.enumerated() {
-            try await eventItem.start(on: context)
+            if reblog.visibility == .followers, allowedInboxes.contains(eventItem.url) == false {
+                try await eventItem.error("Destination is outside the boost audience.", on: context)
+                continue
+            }
 
             // Translate string into URL.
             guard let sharedInboxUrl = URL(string: eventItem.url) else {
@@ -661,18 +792,24 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
                 continue
             }
 
+            // Record the attempt only after validating the destination and current audience.
+            try await eventItem.start(on: context)
+
             // Prepare ActivityPub client.
             context.logger.info("[\(index + 1)/\(eventItemsToProceed.count)] Sending announce: '\(activityPubReblog.activityPubStatusId)' (orginal status id: '\(status.stringId() ?? "")') to shared inbox: '\(sharedInboxUrl.absoluteString)'.")
-            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent, host: sharedInboxUrl.host)
+            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent,
+                                                      host: sharedInboxUrl.host, urlSession: urlSession)
 
             do {
                 // Send status announce via network to remote server.
                 try await activityPubClient.announce(activityPubStatusId: activityPubReblog.activityPubStatusId,
-                                                     activityPubProfile: activityPubReblog.activityPubProfile,
+                                                     activityPubProfile: statusActivityPubEvent.user.activityPubProfile,
                                                      published: activityPubReblog.published,
-                                                     activityPubReblogProfile: activityPubReblog.activityPubReblogProfile,
-                                                     activityPubReblogStatusId: activityPubReblog.activityPubReblogStatusId,
-                                                     on: sharedInboxUrl)
+                                                     activityPubReblogProfile: status.user.activityPubProfile,
+                                                     activityPubReblogStatusId: status.activityPubId,
+                                                     on: sharedInboxUrl,
+                                                     visibility: visibility,
+                                                     note: originalNote)
 
                 // Mark event item as finished successfully.
                 try? await eventItem.success(on: context)
@@ -714,6 +851,23 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
             return
         }
 
+        let reblogVisibility = activityPubUnreblog.visibility ?? .public
+        guard status.reblogRetractionVisibility(by: statusActivityPubEvent.$user.id, visibility: reblogVisibility) == reblogVisibility,
+              let visibility = reblogVisibility.announceVisibility,
+              activityPubUnreblog.userId == statusActivityPubEvent.$user.id,
+              activityPubUnreblog.orginalStatusId == status.id else {
+            try await statusActivityPubEvent.error("Cannot unannounce a restricted reblog or original status.", on: context)
+            return
+        }
+
+        // A restricted Undo must carry the delivery snapshot captured before deleting the boost.
+        if reblogVisibility == .followers,
+           (activityPubUnreblog.recipientInboxes == nil || statusActivityPubEvent.reblogStatusId != activityPubUnreblog.statusId) {
+            try await statusActivityPubEvent.error("Missing restricted Undo delivery snapshot.", on: context)
+            return
+        }
+        let allowedInboxes = Set(activityPubUnreblog.recipientInboxes ?? [])
+
         // Download suspended servers list.
         let suspendedServers = await suspendedServersService.getSnapshot(on: context)
 
@@ -722,6 +876,11 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
 
         // Send updated note to all inboxes.
         for (index, eventItem) in eventItemsToProceed.enumerated() {
+            if reblogVisibility == .followers, allowedInboxes.contains(eventItem.url) == false {
+                try await eventItem.error("Destination is outside the previous boost audience.", on: context)
+                continue
+            }
+
             try await eventItem.start(on: context)
 
             // Translate string into URL.
@@ -742,16 +901,18 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
 
             // Prepare ActivityPub client.
             context.logger.info("[\(index + 1)/\(eventItemsToProceed.count)] Sending unannounce: '\(activityPubUnreblog.activityPubStatusId)' (orginal status id: '\(status.stringId() ?? "")') to shared inbox: '\(sharedInboxUrl.absoluteString)'.")
-            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent, host: sharedInboxUrl.host)
+            let activityPubClient = ActivityPubClient(privatePemKey: privateKey, userAgent: Constants.userAgent,
+                                                      host: sharedInboxUrl.host, urlSession: urlSession)
 
             do {
                 // Send status announce via network to remote server.
                 try await activityPubClient.unannounce(activityPubStatusId: activityPubUnreblog.activityPubStatusId,
-                                                       activityPubProfile: activityPubUnreblog.activityPubProfile,
+                                                       activityPubProfile: statusActivityPubEvent.user.activityPubProfile,
                                                        published: activityPubUnreblog.published,
-                                                       activityPubReblogProfile: activityPubUnreblog.activityPubReblogProfile,
-                                                       activityPubReblogStatusId: activityPubUnreblog.activityPubReblogStatusId,
-                                                       on: sharedInboxUrl)
+                                                       activityPubReblogProfile: status.user.activityPubProfile,
+                                                       activityPubReblogStatusId: status.activityPubId,
+                                                       on: sharedInboxUrl,
+                                                       visibility: visibility)
 
                 // Mark event item as finished successfully.
                 try? await eventItem.success(on: context)
@@ -997,17 +1158,18 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
         }
     }
 
-    /// Delivers a private Delete only to the original explicit remote recipients, using their personal inboxes.
+    /// Delivers a restricted Delete to the inboxes captured before deleting the status.
     /// Errors propagate to StatusDeleterJob so its existing retry policy can retry delivery.
-    private func deleteDirectMessage(_ message: DirectMessageDeleteJobDto,
-                                     statusActivityPubId: String,
-                                     on context: ExecutionContext) async throws {
+    private func deleteRestricted(_ message: StatusDeleteAudienceDto,
+                                  statusActivityPubId: String,
+                                  unreblog: ActivityPubUnreblogDto? = nil,
+                                  on context: ExecutionContext) async throws {
         guard message.recipientInboxes.isEmpty == false else {
             return
         }
 
         guard let privateKey = message.privateKey else {
-            throw Abort(.internalServerError, reason: "Missing direct-message signing key.")
+            throw Abort(.internalServerError, reason: "Missing restricted status signing key.")
         }
 
         var deliveredInboxes: Set<String> = []
@@ -1030,19 +1192,27 @@ final class ActivityPubOutgoingStatusService: ActivityPubOutgoingStatusServiceTy
                                            urlSession: urlSession)
 
             do {
-                try await client.delete(actorId: message.actorId,
-                                        statusId: statusActivityPubId,
-                                        on: url,
-                                        recipientActorIds: message.recipientActorIds)
+                if let unreblog {
+                    try await client.unannounce(activityPubStatusId: unreblog.activityPubStatusId,
+                                                activityPubProfile: message.actorId, published: unreblog.published,
+                                                activityPubReblogProfile: unreblog.activityPubReblogProfile,
+                                                activityPubReblogStatusId: unreblog.activityPubReblogStatusId,
+                                                on: url, visibility: .followers)
+                } else {
+                    try await client.delete(actorId: message.actorId,
+                                            statusId: statusActivityPubId,
+                                            on: url,
+                                            recipientActorIds: message.recipientActorIds)
+                }
             } catch {
-                // Continue with the other recipients before asking the queue to retry this idempotent Delete.
+                // Continue with the other recipients before asking the queue to retry this idempotent retraction.
                 hasFailures = true
-                context.logger.warning("Direct-message Delete delivery failed for inbox: '\(inbox)'.")
+                context.logger.warning("Restricted status retraction failed for inbox: '\(inbox)'.")
             }
         }
 
         if hasFailures {
-            throw Abort(.badGateway, reason: "Direct-message Delete failed for one or more inboxes.")
+            throw Abort(.badGateway, reason: "Restricted status retraction failed for one or more inboxes.")
         }
     }
 

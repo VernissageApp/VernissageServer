@@ -99,6 +99,15 @@ extension NoteDto {
         return self.urlRaw?.firstUrl() ?? ""
     }
     
+    /// The edit version advertised by the remote actor, with or without fractional seconds.
+    public var updatedDate: Date? {
+        guard let updated = self.updated else {
+            return nil
+        }
+
+        return updated.fromISO8601String() ?? ISO8601DateFormatter().date(from: updated)
+    }
+
     /// Some instances are returning two properties: `id` and `url` instead only `id` as string to parent status.
     public var inReplyTo: String? {
         return self.inReplyToRaw?.firstReplyTo()

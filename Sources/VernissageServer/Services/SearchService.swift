@@ -6,6 +6,7 @@
 
 import Vapor
 import Fluent
+import FluentSQL
 import ActivityPubKit
 import Queues
 import RegexBuilder
@@ -89,6 +90,7 @@ final class SearchService: SearchServiceType {
                     .filter(\.$activityPubUrl == query)
             }
             .filter(\.$visibility ~~ [.public, .quietPublic])
+            .filter(.sql(embed: StatusesService.visibilityFilter(userId: nil)))
             .filter(\.$replyToStatus.$id == nil)
             .with(\.$user)
             .with(\.$attachments) { attachment in

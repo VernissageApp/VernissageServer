@@ -61,7 +61,7 @@ final class ActivityPubDirectMessagesService: ActivityPubDirectMessagesServiceTy
         let actors = activity.actor.actorIds()
 
         guard actors.count == 1, let actorId = actors.first, note.attributedTo == actorId,
-              sameOrigin(note.id, actorId) else {
+              note.id.hasSameOrigin(as: actorId) else {
             context.logger.warning("[DirectMessages] Create actor does not match note ownership.")
 
             return
@@ -233,7 +233,7 @@ final class ActivityPubDirectMessagesService: ActivityPubDirectMessagesServiceTy
             status.note = note.content ?? ""
             status.sensitive = note.sensitive ?? false
             status.contentWarning = note.summary
-            status.updatedByUserAt = self.remoteEditDate(note.updated) ?? Date()
+            status.updatedByUserAt = note.updatedDate ?? Date()
             try await status.save(on: database)
 
             // History retains the old files; unattached originals follow the existing attachment cleanup process.
@@ -257,25 +257,16 @@ final class ActivityPubDirectMessagesService: ActivityPubDirectMessagesServiceTy
         guard status.isLocal == false, status.visibility == .mentioned,
               status.user.isLocal == false, status.user.isBlocked == false, status.user.isSuppressed == false,
               actors.count == 1, actors.first == status.user.activityPubProfile,
-              note.attributedTo == status.user.activityPubProfile, sameOrigin(note.id, status.user.activityPubProfile) else {
+              note.attributedTo == status.user.activityPubProfile, note.id.hasSameOrigin(as: status.user.activityPubProfile) else {
             return false
         }
 
         // Compare explicit edit versions without changing the local arrival time used for inbox ordering.
-        if let updated = remoteEditDate(note.updated), let previous = status.updatedByUserAt {
+        if let updated = note.updatedDate, let previous = status.updatedByUserAt {
             return updated > previous
         }
 
         return true
-    }
-
-    private func remoteEditDate(_ value: String?) -> Date? {
-        guard let value else {
-            return nil
-        }
-
-        // Federated servers send ISO 8601 dates both with and without fractional seconds.
-        return value.fromISO8601String() ?? ISO8601DateFormatter().date(from: value)
     }
 
     /// Archives the previous content and media using the same history models as ordinary status edits.
@@ -312,27 +303,13 @@ final class ActivityPubDirectMessagesService: ActivityPubDirectMessagesServiceTy
         }
     }
 
-    /// Without forwarding/ownership proofs, a signed sender cannot claim a note id hosted by another origin.
-    private func sameOrigin(_ objectId: String, _ actorId: String) -> Bool {
-        guard let object = URL(string: objectId), let actor = URL(string: actorId),
-              let scheme = object.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              scheme == actor.scheme?.lowercased(), let host = object.host?.lowercased(),
-              host == actor.host?.lowercased() else {
-            return false
-        }
-
-        let defaultPort = scheme == "https" ? 443 : 80
-
-        return (object.port ?? defaultPort) == (actor.port ?? defaultPort)
-    }
-
     private func addressedActors(note: NoteDto, activity: ActivityDto) -> [String] {
         let addresses = note.to != nil || note.cc != nil
             ? (note.to?.actorIds() ?? []) + (note.cc?.actorIds() ?? [])
             : (activity.to?.actorIds() ?? []) + (activity.cc?.actorIds() ?? [])
 
         return Array(Set(addresses.filter {
-            $0 != "https://www.w3.org/ns/activitystreams#Public" && $0.hasSuffix("/followers") == false
+            StatusVisibility.publicAddresses.contains($0) == false
         })).sorted()
     }
 

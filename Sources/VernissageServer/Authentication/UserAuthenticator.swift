@@ -5,24 +5,27 @@
 //
 
 import Vapor
+import Fluent
 
-/// An authenticator to verify the existence and validity of the JWT token.
+/// An authenticator that verifies the JWT and its associated server-side session.
 ///
-/// First we check if we have token in the cooke `access-token`, id not then
-/// we check if we have token as `Authorization: Bearer` header.
+/// Reads the token from the `access-token` cookie or the `Authorization: Bearer` header.
 struct UserAuthenticator: AsyncRequestAuthenticator {
     typealias User = UserPayload
     
     func authenticate(request: Vapor.Request) async throws {
-        guard let accessToken = self.getAccessToken(request: request) else {
+        guard let accessToken = Self.getAccessToken(request: request) else {
             return
         }
         
         let authorizationPayload = try await request.jwt.verify(accessToken, as: UserPayload.self)
-        request.auth.login(authorizationPayload)
+        let tokensService = request.application.services.tokensService
+        let currentPayload = try await tokensService.validateAccessSession(for: authorizationPayload, on: request.db)
+
+        request.auth.login(currentPayload)
     }
     
-    private func getAccessToken(request: Vapor.Request) -> String? {
+    static func getAccessToken(request: Vapor.Request) -> String? {
         if let cookieAccessToken = request.cookies[Constants.accessTokenName], cookieAccessToken.string.isEmpty == false {
             return cookieAccessToken.string
         }

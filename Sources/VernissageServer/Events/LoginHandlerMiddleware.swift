@@ -26,7 +26,7 @@ struct LoginHandlerMiddleware: AsyncMiddleware {
         do {
             let response = try await next.respond(to: request)
             
-            event.responseBody = response.body.string
+            // The response contains credentials that must not be stored in the event log.
             event.wasSuccess = true
             event.userId = request.auth.get(UserPayload.self)?.id.toId()
             

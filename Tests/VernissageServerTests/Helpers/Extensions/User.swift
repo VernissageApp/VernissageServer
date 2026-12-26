@@ -57,6 +57,7 @@ extension Application {
                         forgotPasswordDate: forgotPasswordDate,
                         bio: bio,
                         isApproved: isApproved,
+                        userFollowers: isLocal ? nil : "http://localhost:8080/actors/\(userName)/followers",
                         publishedAt: Date(),
                         isSupporter: isSupporter,
                         isSupporterFlagEnabled: isSupporterFlagEnabled,

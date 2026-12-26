@@ -178,5 +178,23 @@ extension ControllersTests {
             // Assert.
             #expect(response.status == HTTPResponseStatus.unauthorized, "Response http status code should be unauthoroized (401).")
         }
+
+        @Test
+        func `Unrelated user cannot report a followers-only status`() async throws {
+            // Arrange.
+            let owner = try await application.createUser(userName: "visibilityreportowner")
+            let reader = try await application.createUser(userName: "visibilityreportreader")
+            let status = try await application.createStatus(user: owner, note: "Restricted", visibility: .followers)
+            let report = ReportRequestDto(reportedUserId: try #require(owner.stringId()), statusId: status.stringId(),
+                                          comment: "Report", forward: false, category: nil, ruleIds: nil)
+
+            // Act.
+            let response = try await application.getErrorResponse(as: .user(userName: reader.userName, password: "p@ssword"),
+                                                                   to: "/reports", method: .POST, data: report)
+
+            // Assert.
+            #expect(response.status == .forbidden)
+            #expect(try await application.getReport(userId: reader.requireID()) == nil)
+        }
     }
 }

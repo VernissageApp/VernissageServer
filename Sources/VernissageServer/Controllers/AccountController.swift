@@ -23,7 +23,7 @@ extension AccountController: RouteCollection {
             .post("login", use: login)
         
         accountGroup
-            .grouped(EventHandlerMiddleware(.accountLogout))
+            .grouped(EventHandlerMiddleware(.accountLogout, storeRequest: false))
             .grouped(CacheControlMiddleware(.noStore))
             .post("logout", use: logout)
         
@@ -79,7 +79,7 @@ extension AccountController: RouteCollection {
             .post("confirm", use: forgotPasswordConfirm)
         
         accountGroup
-            .grouped(EventHandlerMiddleware(.accountRefresh))
+            .grouped(EventHandlerMiddleware(.accountRefresh, storeRequest: false, storeResponse: false))
             .grouped(CacheControlMiddleware(.noStore))
             .post("refresh-token", use: refresh)
         
@@ -189,12 +189,12 @@ struct AccountController {
     func login(request: Request) async throws -> Response {
         let loginRequestDto = try request.content.decode(LoginRequestDto.self)
         let usersService = request.application.services.usersService
-        let isMachineTrusted = self.isMachineTrusted(on: request)
-
-        let user = try await usersService.login(userNameOrEmail: loginRequestDto.userNameOrEmail,
-                                                password: loginRequestDto.password,
-                                                isMachineTrusted: isMachineTrusted,
-                                                on: request)
+        let (user, trustedDeviceToken) = try await usersService.login(
+            userNameOrEmail: loginRequestDto.userNameOrEmail,
+            password: loginRequestDto.password,
+            rememberDevice: loginRequestDto.useCookies == true && loginRequestDto.trustMachine == true,
+            on: request
+        )
         
         let tokensService = request.application.services.tokensService
         let accessToken = try await tokensService.createAccessTokens(forUser: user,
@@ -206,13 +206,12 @@ struct AccountController {
         
         return try await self.createAccessTokenResponse(on: request,
                                                         accessToken: accessToken,
-                                                        trustMachine: loginRequestDto.trustMachine)
+                                                        trustedDeviceToken: trustedDeviceToken)
     }
     
     /// This is a endpoint for signing out.
     ///
-    /// This endpoint is signing out user from the system. His main responsibility is to clear cookies from the browser.
-    /// Only serve have access to the cookies and only server can clear them.
+    /// Revokes the current session and clears cookies from the browser.
     ///
     /// > Important: Endpoint URL: `/api/v1/account/logout`.
     ///
@@ -225,6 +224,7 @@ struct AccountController {
     /// ```
     @Sendable
     func logout(request: Request) async throws -> Response {
+        try await request.application.services.tokensService.revokeCurrentSession(on: request)
         return try await self.clearCookies(on: request)
     }
     
@@ -516,17 +516,23 @@ struct AccountController {
     /// - Throws: `Validation.validationError` if validation errors occurs.
     /// - Throws: `EntityNotFoundError.userNotFound` if user not exists.
     /// - Throws: `ForgotPasswordError.userAccountIsBlocked` if user account is blocked. You cannot change password right now.
+    /// - Throws: `ForgotPasswordError.invalidRedirectBaseUrl` if the reset destination is not allowed by the instance configuration.
     @Sendable
     func forgotPasswordToken(request: Request) async throws -> HTTPResponseStatus {
         let forgotPasswordRequestDto = try request.content.decode(ForgotPasswordRequestDto.self)
-        
+
+        // Validate the reset destination before generating or replacing the user's token.
+        let redirectBaseUrl = try forgotPasswordRequestDto.validatedRedirectBaseUrl(
+            baseAddress: request.application.settings.cached?.baseAddress ?? "",
+            environment: request.application.environment)
+
         let usersService = request.application.services.usersService
         let emailsService = request.application.services.emailsService
 
         let user = try await usersService.forgotPassword(email: forgotPasswordRequestDto.email, on: request)
         
         try await emailsService.dispatchForgotPasswordEmail(user: user,
-                                                            redirectBaseUrl: forgotPasswordRequestDto.redirectBaseUrl,
+                                                            redirectBaseUrl: redirectBaseUrl,
                                                             on: request)
 
         return HTTPStatus.ok
@@ -637,11 +643,7 @@ struct AccountController {
         
         let tokensService = request.application.services.tokensService
 
-        let refreshTokenFromDb = try await tokensService.validateRefreshToken(refreshToken: oldRefreshToken.refreshToken, on: request)
-        let user = try await tokensService.getUserByRefreshToken(refreshToken: refreshTokenFromDb.token, on: request)
-
-        let accessToken = try await tokensService.updateAccessTokens(forUser: user,
-                                                                     refreshToken: refreshTokenFromDb,
+        let accessToken = try await tokensService.updateAccessTokens(refreshToken: oldRefreshToken.refreshToken,
                                                                      regenerateRefreshToken: oldRefreshToken.regenerateRefreshToken,
                                                                      useCookies: oldRefreshToken.useCookies,
                                                                      useLongAccessToken: false,
@@ -652,9 +654,9 @@ struct AccountController {
         return try await self.createAccessTokenResponse(on: request, accessToken: accessToken)
     }
     
-    /// Revoke refresh token.
+    /// Revoke all sessions for a user.
     ///
-    /// Endpoint will revoke all refresh tokens created in context of specified in Url user. Access to that endpoint have administrator
+    /// Revokes all refresh tokens and their associated access tokens for the specified user. Access to that endpoint have administrator
     /// and user mentioned in the Url (when user and `accessToken` match).
     ///
     /// > Important: Endpoint URL: `/api/v1/account/refresh-token/:userName`.
@@ -694,13 +696,15 @@ struct AccountController {
             throw EntityNotFoundError.userNotFound
         }
 
-        // Administrator can revoke all refresh tokens.
-        guard authorizationPayload.isAdministrator() || authorizationPayload.userName == user.userName else {
+        // Administrator can revoke all sessions.
+        guard authorizationPayload.isAdministrator() || authorizationPayload.id.toId() == user.id else {
             throw Abort(.forbidden)
         }
         
         let tokensService = request.application.services.tokensService
-        try await tokensService.revokeRefreshTokens(forUser: user, on: request)
+        try await request.db.transaction { database in
+            try await tokensService.revokeRefreshTokens(forUserId: user.requireID(), on: database)
+        }
 
         return HTTPStatus.ok
     }
@@ -862,11 +866,15 @@ struct AccountController {
             throw TwoFactorTokenError.tokenNotValid
         }
         
+        let trustedDevicesService = request.application.services.trustedDevicesService
+        let tokensService = request.application.services.tokensService
         try await request.db.transaction { database in
             user.twoFactorEnabled = false
 
-            try await twoFactorToken.delete(on: database)
             try await user.save(on: database)
+            try await twoFactorToken.delete(on: database)
+            try await trustedDevicesService.revoke(for: authorizationPayloadId, on: database)
+            try await tokensService.revokeRefreshTokens(forUserId: authorizationPayloadId, on: database)
         }
         
         return HTTPStatus.ok
@@ -952,7 +960,9 @@ struct AccountController {
         try await emailsService.dispatchConfirmAccountEmail(user: user, redirectBaseUrl: redirectBaseUrl, on: request)
     }
     
-    private func createAccessTokenResponse(on request: Request, accessToken: AccessTokens, trustMachine: Bool? = nil) async throws -> Response {
+    private func createAccessTokenResponse(on request: Request,
+                                           accessToken: AccessTokens,
+                                           trustedDeviceToken: TrustedDeviceToken? = nil) async throws -> Response {
         let response = try await accessToken.toAccessTokenDto().encodeResponse(for: request)
         response.status = .ok
         
@@ -979,11 +989,9 @@ struct AccountController {
             response.cookies[Constants.refreshTokenName] = cookieRefreshToken
             response.cookies[Constants.xsrfTokenName] = xsrfToken
             
-            if let trustMachine, trustMachine {
-                let isMachineTrustedTime: TimeInterval = 30 * 24 * 60 * 60  // 30 days
-                let isMachineTrustedExpirationDate = Date().addingTimeInterval(isMachineTrustedTime)
-                let isMachineTrustedCookie = HTTPCookies.Value(string: "\(trustMachine)",
-                                                               expires: isMachineTrustedExpirationDate,
+            if let trustedDeviceToken {
+                let isMachineTrustedCookie = HTTPCookies.Value(string: trustedDeviceToken.value,
+                                                               expires: trustedDeviceToken.expiryDate,
                                                                isSecure: request.application.environment != .development,
                                                                isHTTPOnly: true,
                                                                sameSite: HTTPCookies.SameSitePolicy.lax)
@@ -1035,13 +1043,5 @@ struct AccountController {
 
         let refreshTokenDto = try request.content.decode(RefreshTokenDto.self)
         return refreshTokenDto
-    }
-    
-    private func isMachineTrusted(on request: Request) -> Bool {
-        if let isMachineTrusted = request.cookies[Constants.isMachineTrustedName], isMachineTrusted.string.isEmpty == false {
-            return true
-        }
-
-        return false
     }
 }
