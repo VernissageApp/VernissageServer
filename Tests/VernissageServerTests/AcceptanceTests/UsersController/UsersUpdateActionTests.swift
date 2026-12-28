@@ -29,7 +29,7 @@ extension ControllersTests {
                                   userName: "user name should not be changed",
                                   account: "account name should not be changed",
                                   name: "Nick Perry-Fear",
-                                  bio: "Architect in most innovative company.",
+                                  bio: "Architect (#Zdjęcie/#foto) #zdjęcie",
                                   photosCount: 0,
                                   statusesCount: 0,
                                   followersCount: 0,
@@ -48,12 +48,17 @@ extension ControllersTests {
                 decodeTo: UserDto.self
             )
             
+            let hashtags = try await UserHashtag.query(on: application.db)
+                .filter(\.$user.$id == user.requireID())
+                .all(\.$hashtag)
+
             // Assert.
             #expect(updatedUserDto.id == user.stringId(), "Property 'user' should not be changed.")
             #expect(updatedUserDto.userName == user.userName, "Property 'userName' should not be changed.")
             #expect(updatedUserDto.account == user.account, "Property 'account' should not be changed.")
             #expect(updatedUserDto.email == user.email, "Property 'email' should not be changed.")
             #expect(updatedUserDto.name == userDto.name, "Property 'name' should be changed.")
+            #expect(hashtags.sorted() == ["Zdjęcie", "foto"])
             #expect(updatedUserDto.bio == userDto.bio, "Property 'bio' should be changed.")
             #expect(updatedUserDto.manuallyApprovesFollowers == true, "Property 'manuallyApprovesFollowers' should be changed.")
             #expect(updatedUserDto.includePublicPostsInSearchEngines == true, "Property 'includePublicPostsInSearchEngines' should be changed.")

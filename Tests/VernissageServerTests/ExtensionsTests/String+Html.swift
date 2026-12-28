@@ -285,4 +285,218 @@ This status for @wify.
 """
         #expect(html == expectedHtml)
     }
+
+    // FEP-eb48 examples. Every occurrence must be linked, including repeated tags.
+    private static let hashtagExamples = [
+        "#hashtag",
+        "\"#hashtag\"",
+        "\" #hashtag\"",
+        "(#hashtag/#hashtag)",
+        "( #hashtag/#hashtag)",
+        "( #hashtag /#hashtag)",
+        "( #hashtag / #hashtag)",
+        "-#hashtag",
+        "_#hashtag",
+        "!#hashtag",
+        "?#hashtag",
+        "@#hashtag",
+        ";#hashtag",
+        ",#hashtag",
+        ".'#hashtag",
+        "[#hashtag",
+        "&#hashtag",
+        "^#hashtag"
+    ]
+
+    @Test(arguments: hashtagExamples)
+    func `HTML links each FEP-eb48 hashtag`(content: String) {
+        // Arrange.
+        let link = #"<a href="https://vernissage.com/tags/hashtag" rel="tag" class="mention hashtag">#hashtag</a>"#
+        let expected = content.replacingOccurrences(of: "#hashtag", with: link)
+
+        // Act.
+        let html = content.html(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(html == expected)
+    }
+
+    @Test(arguments: hashtagExamples)
+    func `Markdown links each FEP-eb48 hashtag`(content: String) {
+        // Arrange.
+        let link = #"<a href="https://vernissage.com/tags/hashtag">#hashtag</a>"#
+        let expected = content.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "#hashtag", with: link)
+
+        // Act.
+        let html = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(html == "<p>\(expected)</p>")
+    }
+
+    @Test
+    func `URL fragments and underscores alone are not hashtags`() {
+        // Arrange.
+        let content = "https://example.org/page/#photo #___"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: "https://vernissage.com")
+        let markdown = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags.isEmpty)
+        #expect(!html.contains("/tags/"))
+        #expect(!markdown.contains("/tags/"))
+    }
+
+    @Test
+    func `Polish hashtags keep their spelling in Markdown links`() {
+        // Arrange.
+        let content = "(#Zdjęcie) #zdjęcie"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags == ["Zdjęcie"])
+        #expect(html.contains(">#Zdjęcie</a>"))
+        #expect(html.contains(">#zdjęcie</a>"))
+    }
+
+    @Test(arguments: ["C#programming", "&#39;", "https://example.org/a;#tag", "https://example.org/photo(1)#tag"])
+    func `Words, numeric entities and URL fragments stay outside hashtag links`(content: String) {
+        // Arrange.
+        let baseAddress = "https://vernissage.com"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: baseAddress)
+        let markdown = content.markdownHtml(baseAddress: baseAddress)
+
+        // Assert.
+        #expect(hashtags.isEmpty)
+        #expect(!html.contains("/tags/"))
+        #expect(!markdown.contains("/tags/"))
+        if content.hasPrefix("https://") {
+            #expect(html.contains("href=\"\(content)\""))
+            #expect(markdown.contains("href=\"\(content)\""))
+        }
+    }
+
+    @Test
+    func `A hashtag after a URL fragment is still linked`() {
+        // Arrange.
+        let content = "https://example.org/a;#tag &#hashtag"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: "https://vernissage.com")
+        let markdown = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags == ["hashtag"])
+        #expect(html.contains("/tags/hashtag"))
+        #expect(markdown.contains("/tags/hashtag"))
+        #expect(!html.contains("/tags/tag"))
+        #expect(!markdown.contains("/tags/tag"))
+    }
+
+    @Test(arguments: ["See https://example.org/album; then #photo", "See https://example.org/album;"])
+    func `A trailing semicolon stays outside the URL`(content: String) {
+        // Arrange.
+        let baseAddress = "https://vernissage.com"
+
+        // Act.
+        let html = content.html(baseAddress: baseAddress)
+        let markdown = content.markdownHtml(baseAddress: baseAddress)
+
+        // Assert.
+        for output in [html, markdown] {
+            #expect(output.contains("href=\"https://example.org/album\""))
+            #expect(output.contains("</a>;"))
+        }
+    }
+
+    @Test
+    func `Literal anchor markup in plain text keeps the same hashtags as escaped HTML`() {
+        // Arrange.
+        let content = "<a href=test>#foto</a>"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags == ["foto"])
+        #expect(html.contains("&lt;a href=test&gt;"))
+        #expect(html.contains("href=\"https://vernissage.com/tags/foto\""))
+        #expect(html.contains(">#foto</a>&lt;/a&gt;"))
+    }
+
+    @Test
+    func `Markdown fragment links keep their destination next to a hashtag`() {
+        // Arrange.
+        let content = "[chapter](#intro) #photo"
+
+        // Act.
+        let html = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(html == ##"<p><a href="#intro">chapter</a> <a href="https://vernissage.com/tags/photo">#photo</a></p>"##)
+    }
+
+    @Test(arguments: ["\n", "\r\n", "\r"])
+    func `A URL at the start of a new line keeps its fragment out of hashtags`(lineBreak: String) {
+        // Arrange.
+        let address = "https://example.org/a;#tag"
+        let content = "Bio\(lineBreak)\(address) #photo"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: "https://vernissage.com")
+        let markdown = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags == ["photo"])
+        for output in [html, markdown] {
+            #expect(output.contains("href=\"\(address)\""))
+            #expect(!output.contains("/tags/tag"))
+            #expect(output.contains("/tags/photo"))
+        }
+    }
+
+    @Test(arguments: ["https://example.org:", "https://example.org: then #photo"])
+    func `A trailing colon stays outside the URL`(content: String) {
+        // Act.
+        let html = content.html(baseAddress: "https://vernissage.com")
+        let markdown = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(html.contains("href=\"https://example.org\""))
+        #expect(markdown.contains("href=\"https://example.org\""))
+        #expect(html.contains("</a>:"))
+        // Ink wraps text following a standalone HTML anchor in a paragraph.
+        #expect(markdown.contains("</a><p>:"))
+    }
+
+    @Test
+    func `A URL with a port keeps its path and fragment`() {
+        // Arrange.
+        let content = "https://example.org:8080/a#top"
+
+        // Act.
+        let hashtags = content.getHashtags()
+        let html = content.html(baseAddress: "https://vernissage.com")
+        let markdown = content.markdownHtml(baseAddress: "https://vernissage.com")
+
+        // Assert.
+        #expect(hashtags.isEmpty)
+        for output in [html, markdown] {
+            #expect(output.contains("href=\"\(content)\""))
+            #expect(!output.contains("/tags/"))
+        }
+    }
 }

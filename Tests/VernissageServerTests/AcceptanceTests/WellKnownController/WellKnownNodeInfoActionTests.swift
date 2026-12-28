@@ -31,8 +31,86 @@ extension ControllersTests {
             )
             
             // Assert.
-            #expect(nodeInfoLinksDto.links.first?.rel == "http://nodeinfo.diaspora.software/ns/schema/2.0", "Property 'rel' should conatin protocol version.")
-            #expect(nodeInfoLinksDto.links.first?.href == "http://localhost:8080/api/v1/nodeinfo/2.0", "Property 'href' should contain link to nodeinfo.")
+            for version in ["2.0", "2.1"] {
+                let link = try #require(nodeInfoLinksDto.links.first { $0.rel == "http://nodeinfo.diaspora.software/ns/schema/\(version)" })
+                #expect(link.href == "http://localhost:8080/api/v1/nodeinfo/\(version)")
+            }
+        }
+
+        private let applicationRelation = "https://www.w3.org/ns/activitystreams#Application"
+
+        @Test
+        func `NodeInfo links to a publicly accessible application actor when the system account exists`() async throws {
+            // Arrange.
+            let user = try await application.createUser(userName: "nodeinfoactor", generateKeys: true)
+            let userId = try user.requireID()
+
+            let originalValue = try await application.getSetting(key: .systemDefaultUserId).value
+            try await application.updateSetting(key: .systemDefaultUserId, value: .string(String(userId)))
+
+            defer {
+                do {
+                    try await application.updateSetting(key: .systemDefaultUserId, value: .string(originalValue))
+                } catch {
+                    Issue.record(error)
+                }
+            }
+
+            // Act.
+            let document = try await application.getResponse(to: "/.well-known/nodeinfo", version: .none, decodeTo: NodeInfoLinksDto.self)
+            let actor = try await application.getResponse(to: "/actor", version: .none, decodeTo: PersonDto.self)
+
+            // Assert.
+            #expect(document.links.count == 3)
+            let link = try #require(document.links.first { $0.rel == applicationRelation })
+            #expect(link.href == "http://localhost:8080/actor")
+            #expect(actor.id == link.href)
+            #expect(actor.type == "Application")
+            #expect(actor.publicKey.publicKeyPem == user.publicKey)
+        }
+
+        @Test
+        func `NodeInfo omits the application actor when no system account is configured`() async throws {
+            // Arrange.
+            let originalValue = try await application.getSetting(key: .systemDefaultUserId).value
+            try await application.updateSetting(key: .systemDefaultUserId, value: .string(""))
+
+            defer {
+                do {
+                    try await application.updateSetting(key: .systemDefaultUserId, value: .string(originalValue))
+                } catch {
+                    Issue.record(error)
+                }
+            }
+
+            // Act.
+            let document = try await application.getResponse(to: "/.well-known/nodeinfo", version: .none, decodeTo: NodeInfoLinksDto.self)
+
+            // Assert.
+            #expect(document.links.count == 2)
+            #expect(!document.links.contains { $0.rel == applicationRelation })
+        }
+
+        @Test
+        func `NodeInfo omits the application actor when the configured system account does not exist`() async throws {
+            // Arrange.
+            let originalValue = try await application.getSetting(key: .systemDefaultUserId).value
+            try await application.updateSetting(key: .systemDefaultUserId, value: .string(String(Int64.max)))
+
+            defer {
+                do {
+                    try await application.updateSetting(key: .systemDefaultUserId, value: .string(originalValue))
+                } catch {
+                    Issue.record(error)
+                }
+            }
+
+            // Act.
+            let document = try await application.getResponse(to: "/.well-known/nodeinfo", version: .none, decodeTo: NodeInfoLinksDto.self)
+
+            // Assert.
+            #expect(document.links.count == 2)
+            #expect(!document.links.contains { $0.rel == applicationRelation })
         }
     }
 }

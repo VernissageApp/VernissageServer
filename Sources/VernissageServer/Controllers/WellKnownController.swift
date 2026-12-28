@@ -106,7 +106,7 @@ struct WellKnownController {
         return userResponse
     }
 
-    /// Exposing nodeinfo data.
+    /// Lists NodeInfo schemas and the application actor when a system account is configured.
     ///
     /// NodeInfo is an effort to create a standardized way of exposing metadata about a server running one of the distributed social networks.
     /// The two key goals are being able to get better insights into the user base of distributed social networking and the ability to build tools
@@ -130,7 +130,15 @@ struct WellKnownController {
     ///     "links": [
     ///         {
     ///             "rel": "http://nodeinfo.diaspora.software/ns/schema/2.0",
-    ///             "href": "https://example.com/nodeinfo/2.0"
+    ///             "href": "https://example.com/api/v1/nodeinfo/2.0"
+    ///         },
+    ///         {
+    ///             "rel": "http://nodeinfo.diaspora.software/ns/schema/2.1",
+    ///             "href": "https://example.com/api/v1/nodeinfo/2.1"
+    ///         },
+    ///         {
+    ///             "rel": "https://www.w3.org/ns/activitystreams#Application",
+    ///             "href": "https://example.com/actor"
     ///         }
     ///     ]
     /// }
@@ -145,10 +153,18 @@ struct WellKnownController {
         let applicationSettings = request.application.settings.cached
         let baseAddress = applicationSettings?.baseAddress ?? ""
 
-        let link = NodeInfoLinkDto(rel: "http://nodeinfo.diaspora.software/ns/schema/2.0",
-                               href: "\(baseAddress)/api/v1/nodeinfo/2.0")
-        
-        return NodeInfoLinksDto(links: [link])
+        var links = ["2.0", "2.1"].map { version in
+            NodeInfoLinkDto(rel: "http://nodeinfo.diaspora.software/ns/schema/\(version)",
+                            href: "\(baseAddress)/api/v1/nodeinfo/\(version)")
+        }
+
+        let usersService = request.application.services.usersService
+        if try await usersService.getDefaultSystemUser(on: request.db) != nil {
+            links.append(NodeInfoLinkDto(rel: "https://www.w3.org/ns/activitystreams#Application",
+                                         href: "\(baseAddress)/actor"))
+        }
+
+        return NodeInfoLinksDto(links: links)
     }
     
     /// Exposing host metadata.

@@ -40,9 +40,9 @@ extension String {
         
         for (index, line) in lines.enumerated() {
             lines[index] = line
+                .convertUrlsIntoHtml()
                 .convertTagsIntoMarkdown(baseAddress: baseAddress)
                 .convertUsernamesIntoMarkdown(baseAddress: baseAddress)
-                .convertUrlsIntoHtml()
         }
         
         let converted = lines.joined(separator: "<br />")
@@ -60,16 +60,17 @@ extension String {
             .replacingOccurrences(of: "\r", with: "\n")
     }
 
-    private func escapingHtmlAngleBrackets() -> String {
+    func escapingHtmlAngleBrackets() -> String {
         self
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
     }
     
     private func convertTagsIntoMarkdown(baseAddress: String) -> String {
-        let hashtagPattern = #/(?<prefix>^|[ \/\\+\-=!<>,\.:;*"'{}]{1})(?<tag>#[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF\u0100-\u017F\u0180-\u024F0-9_]{1,})/#
-        return self.replacing(hashtagPattern) { match in
-            "\(match.prefix)[\(match.tag)](\(baseAddress)/tags/\(match.tag.replacingOccurrences(of: "#", with: "")))"
+        return self.replacingHashtags { prefix, tag in
+            // Ink interprets an exclamation mark followed by a link as an image.
+            let escapedPrefix = prefix == "!" ? "\\!" : String(prefix)
+            return "\(escapedPrefix)[#\(tag)](\(baseAddress)/tags/\(tag))"
         }
     }
     
@@ -82,10 +83,8 @@ extension String {
     }
 
     private func convertTagsIntoHtml(baseAddress: String) -> String {
-        let hashtagPattern = #/(?<prefix>^|[ \/\\+\-=!<>,\.:;*"'{}]{1})(?<tag>#[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF\u0100-\u017F\u0180-\u024F0-9_]{1,})/#
-        return self.replacing(hashtagPattern) { match in
-            // "\(match.prefix)[\(match.tag)](\(baseAddress)/tags/\(match.tag.replacingOccurrences(of: "#", with: "")))"
-            "\(match.prefix)<a href=\"\(baseAddress)/tags/\(match.tag.replacingOccurrences(of: "#", with: ""))\" rel=\"tag\" class=\"mention hashtag\">\(match.tag)</a>"
+        return self.replacingHashtags { prefix, tag in
+            "\(prefix)<a href=\"\(baseAddress)/tags/\(tag)\" rel=\"tag\" class=\"mention hashtag\">#\(tag)</a>"
         }
     }
     
@@ -103,10 +102,13 @@ extension String {
     }
     
     private func convertUrlsIntoHtml() -> String {
-        let urlPattern = #/(?<prefix>^|[ +\-=!<>,\.:;*"'{}()\[\]]{1})(?<address>https?:\/\/[^\r\n\t\f\v(){}:;*"'<>{}()\[\] ]*)/#
-        return self.replacing(urlPattern) { match in
-            let withoutSchema = match.address.replacingOccurrences(of: "https://", with: "")
-            return "\(match.prefix)<a href=\"\(match.address)\" rel=\"me nofollow noopener noreferrer\" class=\"url\" target=\"_blank\"><span class=\"invisible\">https://</span>\(withoutSchema)</a>"
+        return self.replacing(inlineLinkPattern) { match in
+            guard let address = match.address else {
+                return String(match.0)
+            }
+
+            let withoutSchema = address.replacingOccurrences(of: "https://", with: "")
+            return "\(match.urlPrefix ?? "")<a href=\"\(address)\" rel=\"me nofollow noopener noreferrer\" class=\"url\" target=\"_blank\"><span class=\"invisible\">https://</span>\(withoutSchema)</a>"
         }
     }
         
