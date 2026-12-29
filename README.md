@@ -1,7 +1,7 @@
 # Vernissage Server
 
 [![Build Server](https://github.com/VernissageApp/VernissageServer/actions/workflows/build.yml/badge.svg)](https://github.com/VernissageApp/VernissageServer/actions/workflows/build.yml)
-[![Swift 6.2](https://img.shields.io/badge/Swift-6.2-orange.svg?style=flat)](https://developer.apple.com/swift/)
+[![Swift 6.4](https://img.shields.io/badge/Swift-6.4-orange.svg?style=flat)](https://developer.apple.com/swift/)
 [![Vapor 4](https://img.shields.io/badge/Vapor-4-blue.svg?style=flat)](https://vapor.codes)
 [![Platforms macOS | Linux](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux-lightgray.svg?style=flat)](https://developer.apple.com/swift/)
 [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-mczachurski%2Fvernissage--server-2496ED?style=flat)](https://hub.docker.com/r/mczachurski/vernissage-server)
@@ -12,7 +12,7 @@ This repository is the backend for the Vernissage ecosystem. It handles authenti
 
 ## Highlights
 
-- Swift 6.2 backend built on Vapor 4
+- Swift 6.4 backend built on Vapor 4
 - SQLite for local development, PostgreSQL for production deployments
 - Redis-backed queues and scheduled jobs, with optional in-process workers
 - S3-compatible object storage support for media files
@@ -50,7 +50,7 @@ The application startup sequence is worth understanding: on startup it loads con
 
 ## Requirements
 
-- Swift 6.2
+- Swift 6.4
 - macOS 15+ or a modern Linux distribution supported by Swift
 - system libraries for image and EXIF processing:
   - `gd`

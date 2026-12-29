@@ -13,43 +13,37 @@ extension NodeInfoController: RouteCollection {
     static let uri: PathComponent = .constant("nodeinfo")
     
     func boot(routes: RoutesBuilder) throws {
-        let webfingerGroup = routes
+        let nodeInfoGroup = routes
             .grouped("api")
             .grouped("v1")
             .grouped(NodeInfoController.uri)
         
-        webfingerGroup
             .grouped(EventHandlerMiddleware(.webfinger))
             .grouped(CacheControlMiddleware(.public()))
-            .get("2.0", use: nodeinfo2)
+
+        nodeInfoGroup.get("2.0", use: nodeinfo20)
+        nodeInfoGroup.get("2.1", use: nodeinfo21)
     }
 }
 
-/// Controller implements NodeInfo protocol.
+/// Publishes server software, registration settings and local usage statistics through NodeInfo.
 ///
-/// NodeInfo is a simple protocol used by Mastodon and other federated social networking software. It provides basic information
-/// about a server (or "node") in a federated network, such as its software version, uptime, and supported features.
-/// NodeInfo protocol allows servers in a federated network to communicate with each other more efficiently.
+/// Clients can discover the supported versions at `/.well-known/nodeinfo`.
 ///
 /// > Important: Base controller URL: `/api/v1/nodeinfo`.
 struct NodeInfoController {
-        
-    /// Exposing NodeInfo data.
+
+    /// Returns the server's NodeInfo 2.0 document.
     ///
-    /// [NodeInfo](http://nodeinfo.diaspora.software) is an effort to create a standardized way of exposing metadata
-    /// about a server running one of the distributed social networks. The two key goals are being able to get better insights into the
-    /// user base of distributed social networking and the ability to build tools that allow users to choose the best fitting software and
-    /// server for their needs.
-    /// More info: [https://github.com/jhass/nodeinfo](https://github.com/jhass/nodeinfo).
+    /// Clients can read the software name and version, supported protocols and services, registration status,
+    /// local usage statistics, server name and description.
     ///
-    /// > Important: Endpoint URL: `/api/v1/nodeinfo`.
+    /// > Important: Endpoint URL: `/api/v1/nodeinfo/2.0`.
     ///
     /// **CURL request:**
     ///
     /// ```bash
-    /// curl "https://example.com/api/v1/nodeinfo" \
-    /// -X GET \
-    /// -H "Content-Type: application/json"
+    /// curl -H "Accept: application/json" "https://example.com/api/v1/nodeinfo/2.0"
     /// ```
     ///
     /// **Example response body:**
@@ -65,7 +59,7 @@ struct NodeInfoController {
     ///         "activitypub"
     ///     ],
     ///     "software": {
-    ///         "name": "Vernissage",
+    ///         "name": "vernissage",
     ///         "version": "1.0"
     ///     },
     ///     "usage": {
@@ -78,19 +72,92 @@ struct NodeInfoController {
     ///         "localPosts": 0
     ///     },
     ///     "metadata": {
-    ///         "nodeName": "localhost"
+    ///         "nodeName": "Example Photos",
+    ///         "nodeDescription": "A community for photographers."
     ///     },
     ///     "version": "2.0"
     /// }
     /// ```
     ///
-    /// - Parameters:
-    ///   - request: The Vapor request to the endpoint.
-    ///
-    /// - Returns: NodeInfo information.
+    /// - Parameter request: The incoming HTTP request.
+    /// - Returns: The [NodeInfo 2.0 document](https://nodeinfo.diaspora.software/ns/schema/2.0) in JSON format.
     @Sendable
-    func nodeinfo2(request: Request) async throws -> NodeInfoDto {
-        let nodeInfoCacheKey = String(describing: NodeInfoDto.self)
+    func nodeinfo20(request: Request) async throws -> NodeInfoDto {
+        let software = NodeInfoSoftwareDto(name: Constants.name.lowercased(), version: Constants.version)
+        return try await self.nodeInfo(request: request, version: "2.0", software: software)
+    }
+
+    /// Returns the server's NodeInfo 2.1 document.
+    ///
+    /// The document includes software details, supported protocols and services, registration status,
+    /// local usage statistics, server name and description. It also exposes the project repository and homepage,
+    /// federation status and ActivityPub actor IDs of local administrators. The Content-Type header identifies the 2.1 schema.
+    ///
+    /// > Important: Endpoint URL: `/api/v1/nodeinfo/2.1`.
+    ///
+    /// **CURL request:**
+    ///
+    /// ```bash
+    /// curl -H "Accept: application/json" "https://example.com/api/v1/nodeinfo/2.1"
+    /// ```
+    ///
+    /// **Example response body:**
+    ///
+    /// ```json
+    /// {
+    ///     "openRegistrations": true,
+    ///     "services": {
+    ///         "inbound": [],
+    ///         "outbound": []
+    ///     },
+    ///     "protocols": [
+    ///         "activitypub"
+    ///     ],
+    ///     "software": {
+    ///         "name": "vernissage",
+    ///         "version": "1.0",
+    ///         "repository": "https://github.com/VernissageApp/VernissageServer",
+    ///         "homepage": "https://joinvernissage.org"
+    ///     },
+    ///     "usage": {
+    ///         "users": {
+    ///             "total": 2,
+    ///             "activeMonth": 2,
+    ///             "activeHalfyear": 2
+    ///         },
+    ///         "localComments": 0,
+    ///         "localPosts": 0
+    ///     },
+    ///     "metadata": {
+    ///         "nodeName": "Example Photos",
+    ///         "nodeDescription": "A community for photographers.",
+    ///         "federation": {
+    ///             "enabled": true
+    ///         },
+    ///         "staffAccounts": [
+    ///             "https://example.com/actors/alice"
+    ///         ]
+    ///     },
+    ///     "version": "2.1"
+    /// }
+    /// ```
+    ///
+    /// - Parameter request: The incoming HTTP request.
+    /// - Returns: The [NodeInfo 2.1 document](https://nodeinfo.diaspora.software/ns/schema/2.1) in JSON format.
+    @Sendable
+    func nodeinfo21(request: Request) async throws -> Response {
+        let software = NodeInfoSoftwareDto(name: Constants.name.lowercased(),
+                                           version: Constants.version,
+                                           repository: "https://github.com/VernissageApp/VernissageServer",
+                                           homepage: "https://joinvernissage.org")
+        let document = try await self.nodeInfo(request: request, version: "2.1", software: software)
+        let response = try await document.encodeResponse(for: request)
+        response.headers.replaceOrAdd(name: .contentType, value: #"application/json; profile="http://nodeinfo.diaspora.software/ns/schema/2.1#""#)
+        return response
+    }
+
+    private func nodeInfo(request: Request, version: String, software: NodeInfoSoftwareDto) async throws -> NodeInfoDto {
+        let nodeInfoCacheKey = "NodeInfoDto:metadata:\(version)"
 
         if let nodeInfoFromCache: NodeInfoDto = try? await request.cache.get(nodeInfoCacheKey) {
             return nodeInfoFromCache
@@ -110,9 +177,20 @@ struct NodeInfoController {
         let localPosts = try await statusesService.count(onlyComments: false, on: request.db)
         let localComments = try await statusesService.count(onlyComments: true, on: request.db)
         
-        let nodeInfoDto = NodeInfoDto(version: "2.0",
+        let metadata: NodeInfoMetadataDto
+        if version == "2.1" {
+            let staffAccounts = try await usersService.administratorActorIds(on: request.db)
+            metadata = NodeInfoMetadataDto(nodeName: nodeName,
+                                           nodeDescription: nodeDescription,
+                                           federation: .init(enabled: true),
+                                           staffAccounts: staffAccounts)
+        } else {
+            metadata = NodeInfoMetadataDto(nodeName: nodeName, nodeDescription: nodeDescription)
+        }
+
+        let nodeInfoDto = NodeInfoDto(version: version,
                                       openRegistrations: isRegistrationOpened,
-                                      software: NodeInfoSoftwareDto(name: Constants.name, version: Constants.version),
+                                      software: software,
                                       protocols: ["activitypub"],
                                       services: NodeInfoServicesDto(outbound: [], inbound: []),
                                       usage: NodeInfoUsageDto(users: NodeInfoUsageUsersDto(total: totalUsers,
@@ -120,9 +198,8 @@ struct NodeInfoController {
                                                                                            activeHalfyear: activeHalfyear),
                                                               localPosts: localPosts,
                                                               localComments: localComments),
-                                      metadata: NodeInfoMetadataDto(nodeName: nodeName,
-                                                                    nodeDescription: nodeDescription))
-        
+                                      metadata: metadata)
+
         try? await request.cache.set(nodeInfoCacheKey, to: nodeInfoDto, expiresIn: .minutes(10))
         return nodeInfoDto
     }

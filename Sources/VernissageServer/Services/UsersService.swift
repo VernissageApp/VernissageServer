@@ -81,6 +81,8 @@ protocol UsersServiceType: Sendable {
     /// - Parameter database: Database to perform the query on.
     /// - Returns: Array of users with moderator privileges.
     /// - Throws: Database errors.
+    func administratorActorIds(on database: Database) async throws -> [String]
+
     func getModerators(on database: Database) async throws -> [User]
 
     /// Returns the default system user if set.
@@ -390,6 +392,18 @@ final class UsersService: UsersServiceType {
             .with(\.$flexiFields)
             .with(\.$roles)
             .first()
+    }
+
+    func administratorActorIds(on database: Database) async throws -> [String] {
+        try await User.query(on: database)
+            .join(UserRole.self, on: \User.$id == \UserRole.$user.$id)
+            .join(Role.self, on: \UserRole.$role.$id == \Role.$id)
+            .filter(Role.self, \.$code == Role.administrator)
+            .filter(\.$isLocal == true)
+            .filter(\.$isBlocked == false)
+            .unique()
+            .sort(\.$activityPubProfile)
+            .all(\.$activityPubProfile)
     }
 
     func getModerators(on database: Database) async throws -> [User] {
@@ -1605,13 +1619,7 @@ final class UsersService: UsersServiceType {
             return
         }
 
-        let hashtagPattern = #/(?<tag>#+[a-zA-Z0-9(_)]{1,})/#
-        let matches = bio.matches(of: hashtagPattern)
-
-        let tags = matches.map { match in
-            String(match.tag.trimmingPrefix("#"))
-        }
-
+        let tags = bio.getHashtags()
         let tagsFromDatabase = try await user.$hashtags.get(on: context.db)
         var tagsToDelete: [UserHashtag] = []
 

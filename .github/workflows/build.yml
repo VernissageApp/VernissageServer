@@ -14,7 +14,7 @@ jobs:
     - name: Install swift
       uses: SwiftyLab/setup-swift@latest
       with:
-        swift-version: '6.2'
+        swift-version: '6.4'
     - name: Update libraries
       run: sudo apt-get -q update
     - name: Install libraries
