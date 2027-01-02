@@ -49,7 +49,13 @@ RUN cp "/usr/libexec/swift/linux/swift-backtrace-static" ./
 RUN cp /build/appsettings.json ./
 
 # Copy resources bundled by SPM to staging area
-RUN find -L "$(swift build --package-path /build -c release --show-bin-path)/" -regex '.*\.resources$' -exec cp -Ra {} ./ \;
+RUN set -e; \
+    bin_path="$(swift build --package-path /build -c release --show-bin-path)"; \
+    for bundle in "$bin_path"/*.resources "$bin_path"/*.bundle; do \
+        if [ -d "$bundle" ]; then cp -RL "$bundle" ./; fi; \
+    done; \
+    test -r VernissageServer_ActivityPubKit.resources/en.lproj/Localizable.strings || \
+    test -r VernissageServer_ActivityPubKit.bundle/en.lproj/Localizable.strings
 
 # Copy any resources from the public directory and views directory if the directories exist
 # Ensure that by default, neither the directory nor any of its contents are writable.
